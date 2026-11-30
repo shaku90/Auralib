@@ -52,7 +52,15 @@ const Users: React.FC = () => {
     const fullNameStr = normalizarTexto(`${u.apellido} ${u.nombre}`);
     const nameFullStr = normalizarTexto(`${u.nombre} ${u.apellido}`);
     const dniStr = normalizarTexto(u.dni);
-    return fullNameStr.includes(query) || nameFullStr.includes(query) || dniStr.includes(query);
+    const rolStr = normalizarTexto(u.rol);
+    const notaStr = normalizarTexto(u.nota || '');
+    return (
+      fullNameStr.includes(query) ||
+      nameFullStr.includes(query) ||
+      dniStr.includes(query) ||
+      rolStr.includes(query) ||
+      notaStr.includes(query)
+    );
   });
 
   const displayedUsuarios = filteredUsuarios.slice(0, visibleCount);
@@ -133,7 +141,7 @@ const Users: React.FC = () => {
   };
 
   return (
-    <div className="p-6">
+    <div className="p-6 max-w-7xl mx-auto">
       <div className="flex justify-between items-center mb-6">
         <h2 className="text-2xl font-bold text-gray-800 tracking-tight">Usuarios</h2>
         <div className="flex gap-3">
@@ -154,7 +162,7 @@ const Users: React.FC = () => {
           </span>
           <input
             type="text"
-            placeholder="Buscar por apellido, nombre o DNI..."
+            placeholder="Buscar por apellido, nombre, DNI o nota..."
             value={searchTerm}
             onChange={(e) => setSearchTerm(e.target.value)}
             className="w-full pl-9 pr-4 py-2 bg-white border border-gray-300 rounded-lg shadow-sm focus:outline-none focus:ring-2 focus:ring-blue-500 text-sm text-gray-900 font-sans"
@@ -171,82 +179,113 @@ const Users: React.FC = () => {
         </div>
       </div>
 
-      <div className="bg-white shadow rounded-lg overflow-hidden">
-        <table className="min-w-full divide-y divide-gray-200">
+      <div className="bg-white shadow rounded-lg overflow-x-auto">
+        <table className="w-full min-w-[960px] table-fixed divide-y divide-gray-200">
           <thead className="bg-gray-50">
             <tr>
-              <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase">Apellido y Nombre</th>
-              <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase">DNI</th>
-              <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase">Edad</th>
-              <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase">Rol</th>
-              <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase">Contacto</th>
-              <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase">Estado</th>
-              <th className="px-6 py-3 text-right text-xs font-medium text-gray-500 uppercase">Acciones</th>
+              <th className="w-[28%] px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase border-l-4 border-l-transparent">Usuario</th>
+              <th className="w-[11%] px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">DNI</th>
+              <th className="w-[23%] px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">Nota</th>
+              <th className="w-[23%] px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase">Contacto</th>
+              <th className="w-[15%] px-4 py-3 text-right text-xs font-medium text-gray-500 uppercase">Acciones</th>
             </tr>
           </thead>
           <tbody className="bg-white divide-y divide-gray-200">
             {filteredUsuarios.length === 0 ? (
               <tr>
-                <td colSpan={7} className="px-6 py-10 text-center text-sm text-gray-500 italic">
+                <td colSpan={5} className="px-4 py-10 text-center text-sm text-gray-500 italic">
                   {searchTerm 
                     ? 'No se encontraron usuarios que coincidan con la búsqueda.' 
                     : 'No hay usuarios registrados en el sistema.'}
                 </td>
               </tr>
             ) : (
-              displayedUsuarios.map((u) => (
-              <tr key={u.id} className="hover:bg-gray-50">
-                <td className="px-6 py-4 whitespace-nowrap text-sm font-medium text-gray-900">
-                  <div className="flex items-center gap-3">
-                    <UserAvatar dni={u.dni} nombre={u.nombre} apellido={u.apellido} className="w-9 h-9 flex-shrink-0" fallbackSize="text-xs" />
-                    <span>{u.apellido}, {u.nombre}</span>
-                  </div>
-                </td>
-                <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-900">{u.dni}</td>
-                <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">{calculateAge(u.fecha_nacimiento)}</td>
-                <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">{u.rol}</td>
-                <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">
-                  {u.email && <div className="text-xs">{u.email}</div>}
-                  {u.telefono && <div className="text-xs">{u.telefono}</div>}
-                  {!u.email && !u.telefono && <span className="text-gray-400">-</span>}
-                </td>
-                <td className="px-6 py-4 whitespace-nowrap text-sm">
-                   {u.activo ? (
-                     <span className="px-2 inline-flex text-xs leading-5 font-semibold rounded-full bg-green-100 text-green-800">Activo</span>
-                   ) : (
-                     <span className="px-2 inline-flex text-xs leading-5 font-semibold rounded-full bg-red-100 text-red-800">Baja</span>
-                   )}
-                </td>
-                <td className="px-6 py-4 whitespace-nowrap text-right text-sm font-medium">
-                    <div className="flex justify-end gap-2">
+              displayedUsuarios.map((u) => {
+                const edad = calculateAge(u.fecha_nacimiento);
+                const nota = u.nota?.trim();
+
+                return (
+                  <tr
+                    key={u.id}
+                    className={`transition-colors ${!u.activo ? 'bg-red-50 hover:bg-red-100/70' : 'hover:bg-gray-50'}`}
+                  >
+                    {/* Columna 1: Avatar, Apellido/Nombre y Rol · Edad */}
+                    <td className={`px-4 py-4 text-sm text-gray-900 border-l-4 ${!u.activo ? 'border-l-red-300' : 'border-l-sky-200/70'}`}>
+                      <div className="flex items-center gap-3">
+                        <UserAvatar
+                          dni={u.dni}
+                          nombre={u.nombre}
+                          apellido={u.apellido}
+                          className={`w-10 h-10 flex-shrink-0 ${!u.activo ? 'opacity-70 grayscale' : ''}`}
+                          fallbackSize="text-xs"
+                        />
+
+                        <div className="min-w-0">
+                          <div className={`font-semibold break-words ${u.activo ? 'text-gray-900' : 'text-gray-500'}`}>
+                            {u.apellido}, {u.nombre}
+                          </div>
+
+                          <div className="text-xs text-gray-500 mt-0.5">
+                            {u.rol}
+                            {edad !== '-' ? ` · ${edad}` : ''}
+                          </div>
+                        </div>
+                      </div>
+                    </td>
+
+                    {/* Columna 2: DNI */}
+                    <td className={`px-4 py-4 whitespace-nowrap text-sm tabular-nums ${u.activo ? 'text-gray-900' : 'text-gray-500'}`}>
+                      {u.dni}
+                    </td>
+
+                    {/* Columna 3: Nota / Observación */}
+                    <td className="px-4 py-4 text-sm text-gray-600">
+                      {nota ? (
+                        <p className="text-xs text-gray-600 leading-relaxed break-words">{nota}</p>
+                      ) : (
+                        <span className="text-gray-400">-</span>
+                      )}
+                    </td>
+
+                    {/* Columna 4: Contacto */}
+                    <td className="px-4 py-4 text-sm text-gray-500">
+                      {u.email && <div className="text-xs break-words">{u.email}</div>}
+                      {u.telefono && <div className="text-xs break-words">{u.telefono}</div>}
+                      {!u.email && !u.telefono && <span className="text-gray-400">-</span>}
+                    </td>
+
+                    {/* Columna 5: Acciones */}
+                    <td className="px-4 py-4 whitespace-nowrap text-right text-sm font-medium">
+                      <div className="flex justify-end gap-2">
                         <button 
-                            type="button"
-                            onClick={() => handleViewHistory(u)}
-                            className="text-blue-600 hover:text-blue-900 bg-blue-50 p-2 rounded hover:bg-blue-100"
-                            title="Ver historial de préstamos"
+                          type="button"
+                          onClick={() => handleViewHistory(u)}
+                          className="text-blue-600 hover:text-blue-900 bg-blue-50 p-2 rounded hover:bg-blue-100"
+                          title="Ver historial de préstamos"
                         >
-                            📜
+                          📜
                         </button>
                         <button 
-                            type="button"
-                            onClick={() => handleEdit(u)}
-                            className="text-yellow-600 hover:text-yellow-900 bg-yellow-50 p-2 rounded hover:bg-yellow-100"
-                            title="Editar usuario"
+                          type="button"
+                          onClick={() => handleEdit(u)}
+                          className="text-yellow-600 hover:text-yellow-900 bg-yellow-50 p-2 rounded hover:bg-yellow-100"
+                          title="Editar usuario"
                         >
-                            ✏️
+                          ✏️
                         </button>
                         <button 
-                            type="button"
-                            onClick={() => handleDelete(u)}
-                            className="text-red-600 hover:text-red-900 bg-red-50 p-2 rounded hover:bg-red-100"
-                            title="Eliminar usuario"
+                          type="button"
+                          onClick={() => handleDelete(u)}
+                          className="text-red-600 hover:text-red-900 bg-red-50 p-2 rounded hover:bg-red-100"
+                          title="Eliminar usuario"
                         >
-                            🗑️
+                          🗑️
                         </button>
-                    </div>
-                </td>
-              </tr>
-            ))
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })
             )}
           </tbody>
         </table>
@@ -387,9 +426,14 @@ const Users: React.FC = () => {
                   <div className="flex justify-between items-center mb-4 border-b border-gray-200 pb-3">
                       <div className="flex items-center gap-3">
                           <UserAvatar dni={selectedUserForHistory.dni} nombre={selectedUserForHistory.nombre} apellido={selectedUserForHistory.apellido} className="w-10 h-10 flex-shrink-0 shadow-sm" fallbackSize="text-sm" />
-                          <h3 className="text-lg font-bold text-gray-800">
-                              Historial de préstamos: {selectedUserForHistory.apellido}, {selectedUserForHistory.nombre}
-                          </h3>
+                          <div>
+                              <h3 className="text-lg font-bold text-gray-800">
+                                  Historial de préstamos: {selectedUserForHistory.apellido}, {selectedUserForHistory.nombre}
+                              </h3>
+                              {selectedUserForHistory.nota?.trim() && (
+                                  <p className="text-xs text-gray-600 mt-0.5">{selectedUserForHistory.nota.trim()}</p>
+                              )}
+                          </div>
                       </div>
                       <button 
                           type="button"

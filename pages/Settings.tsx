@@ -3,7 +3,9 @@ import React, { useEffect, useState, useRef } from 'react';
 import Papa from 'papaparse';
 import { dbService } from '../services/dbService';
 import { Configuracion, Usuario, RolUsuario } from '../types';
-import { marcService, esAutorDuplicado } from '../services/marcService';
+import { marcService } from '../services/marcService';
+import { esAutorDuplicado } from '../utils/textUtils';
+import { Z3950ServersManager } from '../components/Z3950ServersManager';
 
 const Settings: React.FC = () => {
   const [config, setConfig] = useState<Configuracion>({
@@ -66,13 +68,18 @@ const Settings: React.FC = () => {
         backup_auto_habilitado: data.backup_auto_habilitado ?? false,
         backup_intervalo_dias: data.backup_intervalo_dias || 7,
         backup_dir: data.backup_dir || '',
-        ultimo_backup_fecha: data.ultimo_backup_fecha || ''
+        ultimo_backup_fecha: data.ultimo_backup_fecha || '',
+        z3950_servers: data.z3950_servers
       });
     });
   }, []);
 
   const handleSave = async () => {
-    await dbService.saveConfig(config);
+    const latest = await dbService.getConfig();
+    await dbService.saveConfig({
+      ...config,
+      z3950_servers: config.z3950_servers ?? latest.z3950_servers,
+    });
     if (config.backup_auto_habilitado) {
       await dbService.verificarYEjecutarBackupAutomatico();
     }
@@ -985,6 +992,25 @@ const Settings: React.FC = () => {
           </div>
       </div>
 
+      {/* CONTENEDOR 3.5: CATALOGACIÓN COOPERATIVA (PROTOCOLO Z39.50) */}
+      <div className="bg-white rounded-lg shadow overflow-hidden">
+          <div className="bg-gradient-to-r from-blue-900 via-indigo-950 to-slate-900 px-6 py-4 text-white">
+              <h3 className="text-lg font-bold text-white tracking-tight">Catalogación cooperativa (Protocolo Z39.50)</h3>
+          </div>
+
+          <div className="p-6 space-y-4">
+              <p className="text-sm text-gray-600">
+                  Configura los servidores bibliográficos remotos mediante protocolo <strong>Z39.50</strong> para buscar e importar registros MARC21 directamente desde la hoja de carga en <strong>Catálogo</strong>.
+              </p>
+
+              <Z3950ServersManager
+                  onServersChanged={updated =>
+                      setConfig(prev => ({ ...prev, z3950_servers: updated }))
+                  }
+              />
+          </div>
+      </div>
+
       {/* CONTENEDOR 4: DATOS DE DEMOSTRACIÓN Y PRUEBA */}
       <div className="bg-white rounded-lg shadow overflow-hidden">
           <div className="bg-gradient-to-r from-blue-900 via-indigo-950 to-slate-900 px-6 py-4 text-white flex items-center gap-2">
@@ -1012,7 +1038,7 @@ const Settings: React.FC = () => {
 
       {/* Acerca de / Créditos de desarrollo */}
       <div className="mt-8 text-center text-xs text-gray-500 border-t border-gray-300 pt-6">
-        <p className="font-semibold text-gray-700 text-sm">Auralib v1.2.3</p>
+        <p className="font-semibold text-gray-700 text-sm">Auralib v1.3.0</p>
         <p className="mt-1">Sistema de Gestión Bibliotecaria</p>
       </div>
 

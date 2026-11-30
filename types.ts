@@ -142,6 +142,64 @@ export interface Prestamo {
   recurso_titulo?: string;
 }
 
+// Configuración de servidores Z39.50 (Catalogación cooperativa)
+export type Z3950Encoding = 'UTF-8' | 'MARC-8' | 'ISO-8859-1';
+export type Z3950Syntax = 'MARC21' | 'USMARC' | 'UNIMARC';
+export type Z3950SearchField = 'all' | 'title' | 'author' | 'isbn' | 'issn';
+
+export interface Z3950ServerConfig {
+  id: string;
+  nombre: string;
+  host: string;
+  puerto: number;
+  baseDatos: string;
+  usuario?: string;
+  clave?: string;
+  codificacion: Z3950Encoding;
+  sintaxis: Z3950Syntax;
+  activo: boolean;
+  esPredefinido?: boolean;
+}
+
+export interface Z3950MarcSubfield {
+  code: string;
+  value: string;
+}
+
+export interface Z3950MarcField {
+  tag: string;
+  ind1: string;
+  ind2: string;
+  raw: string;
+  subfields?: Z3950MarcSubfield[];
+}
+
+export interface Z3950ParsedRecord {
+  index: number;
+  database?: string;
+  leader: string;
+  fields: Z3950MarcField[];
+  rawMarcText: string;
+  diagnostic?: string;
+}
+
+export interface Z3950TestResult {
+  success: boolean;
+  latencyMs: number;
+  serverInfo?: string;
+  error?: string;
+}
+
+export interface Z3950SearchResult {
+  success: boolean;
+  totalCount: number;
+  returnedCount: number;
+  start: number;
+  records: Z3950ParsedRecord[];
+  latencyMs: number;
+  error?: string;
+}
+
 // Configuración del sistema
 export interface Configuracion {
   dias_prestamo: number;
@@ -152,6 +210,7 @@ export interface Configuracion {
   backup_intervalo_dias?: number;
   backup_dir?: string;
   ultimo_backup_fecha?: string;
+  z3950_servers?: Z3950ServerConfig[];
 }
 
 export interface BackupData {

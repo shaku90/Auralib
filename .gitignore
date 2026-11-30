@@ -24,3 +24,6 @@ release
 *.njsproj
 *.sln
 *.sw?
+
+# Chat attachments / temporary assets
+public/assets/aistudio/

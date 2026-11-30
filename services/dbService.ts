@@ -7,6 +7,8 @@ import { normalizarTexto } from '../utils/textUtils';
  * SERVICIO DE BASE DE DATOS LOCAL (localStorage)
  */
 
+const esCollator = new Intl.Collator('es');
+
 const STORAGE_KEYS = {
   RECURSOS: 'sigb_recursos',
   USUARIOS: 'sigb_usuarios',
@@ -51,7 +53,7 @@ const seedData = () => {
         });
       }
       return list;
-    }))).filter(Boolean).sort((a, b) => a.localeCompare(b, 'es'));
+    }))).filter(Boolean).sort(esCollator.compare);
     localStorage.setItem(STORAGE_KEYS.AUTORIDADES, JSON.stringify(autoresSemilla));
 
     const seedTypesMap: Record<string, TipoResponsabilidad> = {};
@@ -192,7 +194,7 @@ const registrarAutoresYTemas = async (recurso: Partial<Recurso>) => {
   if (recurso.temas && recurso.temas.length > 0) {
     const indicesActuales = getList<string>(STORAGE_KEYS.INDICES);
     const setIndices = new Set([...indicesActuales, ...recurso.temas.map(t => t.toUpperCase().trim())]);
-    saveList(STORAGE_KEYS.INDICES, Array.from(setIndices).sort((a, b) => a.localeCompare(b, 'es')));
+    saveList(STORAGE_KEYS.INDICES, Array.from(setIndices).sort(esCollator.compare));
   }
 
   // 2. Autoridades de autores y sus tipos
@@ -229,7 +231,7 @@ const registrarAutoresYTemas = async (recurso: Partial<Recurso>) => {
         typesMap[norm] = a.tipo;
       }
     });
-    saveList(STORAGE_KEYS.AUTORIDADES, nuevosAutores.sort((a, b) => a.localeCompare(b, 'es')));
+    saveList(STORAGE_KEYS.AUTORIDADES, nuevosAutores.sort(esCollator.compare));
     saveAuthorityTypesMap(typesMap);
   }
 };
@@ -692,7 +694,7 @@ export const dbService = {
 
   // --- INDIZACIÓN ---
   listarTerminosIndizacion: async (): Promise<string[]> => {
-    return getList<string>(STORAGE_KEYS.INDICES).sort((a, b) => a.localeCompare(b, 'es'));
+    return getList<string>(STORAGE_KEYS.INDICES).sort(esCollator.compare);
   },
 
   eliminarTerminoIndizacion: async (termino: string): Promise<void> => {
@@ -730,7 +732,7 @@ export const dbService = {
     });
 
     // Asegurar que no haya duplicados tras el cambio (por si acaso el nuevo término ya existía)
-    const indicesUnicos = Array.from(new Set(nuevosIndices.map(t => t.trim()))).sort((a, b) => a.localeCompare(b, 'es'));
+    const indicesUnicos = Array.from(new Set(nuevosIndices.map(t => t.trim()))).sort(esCollator.compare);
     saveList(STORAGE_KEYS.INDICES, indicesUnicos);
 
     // 2. Reemplazar en todos los recursos del catálogo
@@ -772,7 +774,7 @@ export const dbService = {
           });
         }
         return autores;
-      }))).filter(Boolean).sort((a, b) => a.localeCompare(b, 'es'));
+      }))).filter(Boolean).sort(esCollator.compare);
       saveList(STORAGE_KEYS.AUTORIDADES, list);
       return list;
     }
@@ -790,7 +792,7 @@ export const dbService = {
           return '';
         }).filter(Boolean);
         
-        const cleanList = Array.from(new Set(list)).sort((a, b) => a.localeCompare(b, 'es'));
+        const cleanList = Array.from(new Set(list)).sort(esCollator.compare);
         if (parsed.some(item => item && typeof item === 'object')) {
           saveList(STORAGE_KEYS.AUTORIDADES, cleanList);
         }
@@ -802,10 +804,10 @@ export const dbService = {
     return [];
   },
 
-  obtenerTiposAutoridades: async (): Promise<Record<string, TipoResponsabilidad>> => {
+  obtenerTiposAutoridades: async (recursosExistentes?: Recurso[]): Promise<Record<string, TipoResponsabilidad>> => {
     const typesMap = getAuthorityTypesMap();
     // Complementar con los tipos de las responsabilidades presentes en los recursos
-    const recursos = getList<Recurso>(STORAGE_KEYS.RECURSOS);
+    const recursos = recursosExistentes ?? getList<Recurso>(STORAGE_KEYS.RECURSOS);
     let changed = false;
     recursos.forEach(r => {
       if (r.responsabilidad_principal?.nombre) {
@@ -871,7 +873,7 @@ export const dbService = {
     const autoridades = await dbService.listarAutoridades();
     const existe = autoridades.some(a => a.toLowerCase().trim() === norm);
     if (!existe) {
-      const nuevas = [...autoridades, trimmed].sort((a, b) => a.localeCompare(b, 'es'));
+      const nuevas = [...autoridades, trimmed].sort(esCollator.compare);
       saveList(STORAGE_KEYS.AUTORIDADES, nuevas);
     }
 
@@ -951,7 +953,7 @@ export const dbService = {
 
     const autoridadesActivas = Array.from(new Set(
       autoridades.filter(a => nombresUsados.has(a.toLowerCase().trim()))
-    )).sort((a, b) => a.localeCompare(b, 'es'));
+    )).sort(esCollator.compare);
 
     saveList(STORAGE_KEYS.AUTORIDADES, autoridadesActivas);
 
@@ -985,7 +987,7 @@ export const dbService = {
       }
       return a;
     });
-    const autoridadesUnicas = Array.from(new Set(nuevasAutoridades.map(a => a.trim()))).sort((a, b) => a.localeCompare(b, 'es'));
+    const autoridadesUnicas = Array.from(new Set(nuevasAutoridades.map(a => a.trim()))).sort(esCollator.compare);
     saveList(STORAGE_KEYS.AUTORIDADES, autoridadesUnicas);
 
     // Actualizar mapa de tipos

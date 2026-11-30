@@ -92,3 +92,105 @@ html, body, #root {
   background-clip: text;
   animation: textShimmer 3.5s ease-in-out infinite;
 }
+
+/* Textura punteada tenue 100% CSS (offline) para vista previa vacía */
+.bg-preview-dots {
+  background-color: #f8fafc;
+  background-image: radial-gradient(rgba(100, 116, 139, 0.26) 1.1px, transparent 1.1px);
+  background-size: 20px 20px;
+  background-position: 10px 10px;
+}
+
+/* Planilla A4 de signaturas topográficas (3 x 3 cm exactos) */
+.signatura-a4-preview {
+  width: 21cm;
+  min-height: 29.7cm;
+  padding: 1cm;
+  box-sizing: border-box;
+  flex-shrink: 0;
+}
+
+.signatura-grid {
+  display: grid;
+  grid-template-columns: repeat(6, 3cm);
+  justify-content: center;
+}
+
+.signatura-grid-spaced {
+  gap: 0.15cm;
+}
+
+.signatura-grid-continuous {
+  gap: 0;
+}
+
+.signatura-cell {
+  width: 3cm;
+  height: 3cm;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 0.15cm;
+  position: relative;
+  overflow: hidden;
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+
+.signatura-cell-bordered {
+  border: 0.5px dashed #cbd5e1;
+  background: #ffffff;
+}
+
+.signatura-lines {
+  font-weight: 700;
+  color: #0f172a;
+  text-align: center;
+  width: 100%;
+}
+
+.signatura-line {
+  word-break: break-word;
+}
+
+.signatura-inv {
+  position: absolute;
+  bottom: 0.12cm;
+  left: 0.12cm;
+  right: 0.12cm;
+  text-align: center;
+  font-size: 7.5px;
+  line-height: 1;
+  color: #64748b;
+  font-weight: 500;
+}
+
+.print-signaturas-portal {
+  display: none;
+}
+
+@page {
+  size: A4 portrait;
+  margin: 1cm;
+}
+
+@media print {
+  html,
+  body {
+    height: auto !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+    margin: 0 !important;
+    padding: 0 !important;
+  }
+
+  #root {
+    display: none !important;
+  }
+
+  .print-signaturas-portal {
+    display: block !important;
+  }
+}

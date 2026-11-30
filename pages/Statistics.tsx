@@ -543,7 +543,7 @@ const Statistics: React.FC = () => {
                               fallbackSize="text-xs sm:text-sm"
                             />
                             <div className="min-w-0">
-                              <p className="text-sm sm:text-base font-bold text-white truncate" title={`${item.usuario.apellido}, ${item.usuario.nombre}`}>
+                              <p className="text-sm sm:text-base font-bold text-white truncate">
                                 {item.usuario.apellido}, {item.usuario.nombre}
                               </p>
                               <div className="flex flex-col sm:flex-row sm:items-center gap-1 sm:gap-x-2 sm:gap-y-0 mt-0.5 sm:mt-1 text-xs">
@@ -551,7 +551,7 @@ const Statistics: React.FC = () => {
                                   DNI {item.usuario.dni}
                                 </span>
                                 <span className="hidden sm:inline text-white/60">•</span>
-                                <span className="bg-white/20 text-white font-medium px-2 py-0.5 rounded text-[10px] sm:text-[11px] truncate max-w-[120px] sm:max-w-none border border-white/30" title={item.usuario.rol}>
+                                <span className="bg-white/20 text-white font-medium px-2 py-0.5 rounded text-[10px] sm:text-[11px] truncate max-w-[120px] sm:max-w-none border border-white/30">
                                   {item.usuario.rol}
                                 </span>
                               </div>
@@ -596,7 +596,7 @@ const Statistics: React.FC = () => {
                     return (
                       <div key={index} className="space-y-1">
                         <div className="flex justify-between text-xs font-semibold text-gray-700">
-                          <span className="truncate max-w-[80%]" title={item.category}>{item.category}</span>
+                          <span className="truncate max-w-[80%]">{item.category}</span>
                           <span className="text-gray-500 whitespace-nowrap">{item.count}</span>
                         </div>
                         <div className="w-full bg-gray-100 h-2 rounded-full overflow-hidden">

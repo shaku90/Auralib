@@ -3,10 +3,80 @@ import React, { useState, useEffect, useMemo } from 'react';
 import { dbService } from '../services/dbService';
 import { Recurso, EstadoRecurso, Responsabilidad, TipoResponsabilidad, Ejemplar } from '../types';
 import { ImagenRegistro } from '../components/ImagenRegistro';
-import { esAutorDuplicado } from '../services/marcService';
-import { normalizarTexto } from '../utils/textUtils';
+import { esAutorDuplicado, normalizarTexto } from '../utils/textUtils';
+import { Z3950SearchModal } from '../components/Z3950SearchModal';
+import { SignaturasPrintModal } from '../components/SignaturasPrintModal';
 
 type Step = 'list' | 'select_type' | 'form' | 'indices' | 'authorities';
+
+const scrollPageToTop = (behavior: ScrollBehavior = 'instant') => {
+  window.scrollTo({ top: 0, behavior });
+  const mainContainer = document.querySelector('.overflow-y-auto');
+  if (mainContainer) {
+    if (behavior === 'instant') {
+      mainContainer.scrollTop = 0;
+    } else {
+      mainContainer.scrollTo({ top: 0, behavior });
+    }
+  }
+};
+
+const toEditableArray = (...sources: unknown[]): string[] => {
+  for (const src of sources) {
+    if (Array.isArray(src) && src.length > 0) return src.map(String);
+    if (typeof src === 'string' && src) return [src];
+  }
+  return [''];
+};
+
+const createStringListHandlers = (
+  setter: React.Dispatch<React.SetStateAction<string[]>>
+) => ({
+  add: () => setter(prev => [...prev, '']),
+  update: (idx: number, val: string) =>
+    setter(prev => prev.map((item, i) => (i === idx ? val : item))),
+  remove: (idx: number) =>
+    setter(prev => prev.filter((_, i) => i !== idx)),
+});
+
+const buildSearchBlob = (r: Recurso): string => {
+  const parts: string[] = [];
+  const pushVal = (val?: string | string[]) => {
+    if (!val) return;
+    if (Array.isArray(val)) {
+      for (const item of val) {
+        if (item) parts.push(normalizarTexto(item));
+      }
+    } else {
+      parts.push(normalizarTexto(val));
+    }
+  };
+
+  pushVal(r.titulo);
+  pushVal(r.mencion_responsabilidad);
+  pushVal(r.variante_titulo);
+  pushVal(r.titulo_uniforme);
+  pushVal(r.titulo_clave);
+  pushVal(r.responsabilidad_principal?.nombre);
+  if (r.responsabilidad_secundaria) {
+    for (const sec of r.responsabilidad_secundaria) {
+      if (sec.nombre) parts.push(normalizarTexto(sec.nombre));
+    }
+  }
+  pushVal(r.temas);
+  if (r.ejemplares) {
+    for (const ej of r.ejemplares) {
+      if (ej.inventario) parts.push(normalizarTexto(ej.inventario));
+      if (ej.ubicacion) parts.push(normalizarTexto(ej.ubicacion));
+    }
+  }
+  pushVal(r.contenido);
+  pushVal(r.numero_normalizado);
+  pushVal((r as any).numero_nomalizado);
+  pushVal(r.coleccion);
+
+  return parts.join('\u0000');
+};
 
 interface DescripcionFisicaConfig {
   extensionPlaceholder: string;
@@ -126,29 +196,125 @@ const Catalog: React.FC<CatalogProps> = ({ initialStep = 'list' }) => {
   }, [initialStep]);
 
   useEffect(() => {
-    window.scrollTo({ top: 0, behavior: 'instant' });
-    const mainContainer = document.querySelector('.overflow-y-auto');
-    if (mainContainer) {
-      mainContainer.scrollTop = 0;
-    }
+    scrollPageToTop('instant');
   }, [view]);
-  const [recursos, setRecursos] = useState<Recurso[]>([]);
+  const [allRecursos, setAllRecursos] = useState<Recurso[]>([]);
   const [search, setSearch] = useState('');
+  const [hasSearched, setHasSearched] = useState(false);
   const [searchTerms, setSearchTerms] = useState('');
   const [searchAuthorities, setSearchAuthorities] = useState('');
   const [availableTerms, setAvailableTerms] = useState<string[]>([]);
   const [authorities, setAuthorities] = useState<string[]>([]);
-  const [termCounts, setTermCounts] = useState<Record<string, number>>({});
-  const [authorityCounts, setAuthorityCounts] = useState<Record<string, number>>({});
-  const [authorityTypes, setAuthorityTypes] = useState<Record<string, TipoResponsabilidad>>({});
+  const [persistedAuthorityTypes, setPersistedAuthorityTypes] = useState<Record<string, TipoResponsabilidad>>({});
+  const [authoritiesDetailLoaded, setAuthoritiesDetailLoaded] = useState(false);
   const [visibleCount, setVisibleCount] = useState(20);
   const [visibleTermsCount, setVisibleTermsCount] = useState(150);
   const [visibleAuthoritiesCount, setVisibleAuthoritiesCount] = useState(150);
 
-  // --- MEMOIZED DERIVED STATES FOR HIGH PERFORMANCE ---
+  // --- ESTADOS DERIVADOS MEMOIZADOS ---
+  // El índice de búsqueda se construye recién la primera vez que se busca algo
+  const searchIndex = useMemo(() => {
+    if (!hasSearched) return [];
+    return allRecursos.map(buildSearchBlob);
+  }, [allRecursos, hasSearched]);
+
+  const recursos = useMemo(() => {
+    const query = normalizarTexto(search);
+    if (!query) return allRecursos;
+    return allRecursos.filter((_, idx) => (searchIndex[idx] || '').includes(query));
+  }, [allRecursos, searchIndex, search]);
+
+  const recursosStats = useMemo(() => {
+    let totalEjemplares = 0;
+    let disponibles = 0;
+    let noDisponibles = 0;
+    for (const r of recursos) {
+      for (const e of r.ejemplares) {
+        totalEjemplares++;
+        if (e.estado === EstadoRecurso.DISPONIBLE) {
+          disponibles++;
+        } else {
+          noDisponibles++;
+        }
+      }
+    }
+    return { totalEjemplares, disponibles, noDisponibles };
+  }, [recursos]);
+
   const recursosSorted = useMemo(() => {
     return search ? recursos : [...recursos].reverse();
   }, [recursos, search]);
+
+  const termCounts = useMemo(() => {
+    if (view !== 'indices') return {};
+    const lookup = new Map<string, string>();
+    const counts: Record<string, number> = {};
+    for (const term of availableTerms) {
+      counts[term] = 0;
+      lookup.set(term.toUpperCase().trim(), term);
+    }
+    for (const r of allRecursos) {
+      if (!r.temas) continue;
+      for (const t of r.temas) {
+        const match = lookup.get(t.toUpperCase().trim());
+        if (match) {
+          counts[match] = (counts[match] || 0) + 1;
+        }
+      }
+    }
+    return counts;
+  }, [view, allRecursos, availableTerms]);
+
+  const { authorityCounts, authorityTypes } = useMemo(() => {
+    if (view !== 'authorities') {
+      return {
+        authorityCounts: {} as Record<string, number>,
+        authorityTypes: {} as Record<string, TipoResponsabilidad>,
+      };
+    }
+    const lookup = new Map<string, string>();
+    const counts: Record<string, number> = {};
+    const types: Record<string, TipoResponsabilidad> = {};
+
+    for (const auth of authorities) {
+      counts[auth] = 0;
+      lookup.set(auth.toLowerCase().trim(), auth);
+    }
+
+    for (const r of allRecursos) {
+      if (r.responsabilidad_principal?.nombre) {
+        const match = lookup.get(r.responsabilidad_principal.nombre.toLowerCase().trim());
+        if (match) {
+          counts[match] = (counts[match] || 0) + 1;
+          if (r.responsabilidad_principal.tipo) {
+            types[match] = r.responsabilidad_principal.tipo;
+          }
+        }
+      }
+      if (r.responsabilidad_secundaria) {
+        for (const sec of r.responsabilidad_secundaria) {
+          if (sec.nombre) {
+            const match = lookup.get(sec.nombre.toLowerCase().trim());
+            if (match) {
+              counts[match] = (counts[match] || 0) + 1;
+              if (sec.tipo && !types[match]) {
+                types[match] = sec.tipo;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    for (const auth of authorities) {
+      const norm = auth.toLowerCase().trim();
+      if (persistedAuthorityTypes[norm]) {
+        types[auth] = persistedAuthorityTypes[norm];
+      }
+    }
+
+    return { authorityCounts: counts, authorityTypes: types };
+  }, [view, allRecursos, authorities, persistedAuthorityTypes]);
 
   const filteredTerms = useMemo(() => {
     const searchNormalized = normalizarTexto(searchTerms);
@@ -166,7 +332,7 @@ const Catalog: React.FC<CatalogProps> = ({ initialStep = 'list' }) => {
     );
   }, [authorities, searchAuthorities]);
   
-  // --- FORM STATE ---
+  // --- ESTADO DEL FORMULARIO ---
   const [editingId, setEditingId] = useState<number | null>(null);
   const [tipoMaterial, setTipoMaterial] = useState('Libro');
   
@@ -238,7 +404,27 @@ const Catalog: React.FC<CatalogProps> = ({ initialStep = 'list' }) => {
   const [inventarios, setInventarios] = useState<{ inventario: string; ubicacion: string; estado?: EstadoRecurso }[]>([]);
   const [formError, setFormError] = useState<string | null>(null);
 
-  // --- CONFIRMATION & ALERT MODAL STATE ---
+  // --- ESTADO DEL MODAL Z39.50 ---
+  const [isZ3950ModalOpen, setIsZ3950ModalOpen] = useState(false);
+  const [z3950ImportedBanner, setZ3950ImportedBanner] = useState(false);
+
+  // --- ESTADO PARA IMPRESIÓN DE SIGNATURAS TOPOGRÁFICAS ---
+  const [isPrintSelectMode, setIsPrintSelectMode] = useState(false);
+  const [selectedPrintIds, setSelectedPrintIds] = useState<number[]>([]);
+  const [isSignaturasModalOpen, setIsSignaturasModalOpen] = useState(false);
+
+  const togglePrintSelection = (id: number) => {
+    setSelectedPrintIds(prev =>
+      prev.includes(id) ? prev.filter(item => item !== id) : [...prev, id]
+    );
+  };
+
+  const selectedPrintRecursos = useMemo(() => {
+    const idSet = new Set(selectedPrintIds);
+    return recursosSorted.filter(r => idSet.has(r.id));
+  }, [recursosSorted, selectedPrintIds]);
+
+  // --- ESTADO DE MODALES DE CONFIRMACIÓN Y ALERTA ---
   const [isDuplicateModalOpen, setIsDuplicateModalOpen] = useState(false);
   const [confirmModal, setConfirmModal] = useState<{
     isOpen: boolean;
@@ -298,98 +484,23 @@ const Catalog: React.FC<CatalogProps> = ({ initialStep = 'list' }) => {
   const handleFilterShortcut = (text: string) => {
     setView('list');
     setSearch(text);
-    window.scrollTo({ top: 0, behavior: 'smooth' });
-    const mainContainer = document.querySelector('.overflow-y-auto');
-    if (mainContainer) {
-      mainContainer.scrollTo({ top: 0, behavior: 'smooth' });
-    }
+    scrollPageToTop('smooth');
   };
 
   const loadRecursos = async () => {
-    const data = await dbService.listarRecursos(search);
-    setRecursos(data);
+    const data = await dbService.listarRecursos();
+    setAllRecursos(data);
   };
 
   const loadIndices = async () => {
-      const terms = await dbService.listarTerminosIndizacion();
-      setAvailableTerms(terms);
-      try {
-          const allRecursos = await dbService.listarRecursos();
-          const counts: Record<string, number> = {};
-          terms.forEach(term => {
-              counts[term] = 0;
-          });
-          allRecursos.forEach(r => {
-              if (r.temas) {
-                  r.temas.forEach(t => {
-                      const normalizedTerm = t.toUpperCase().trim();
-                      const match = terms.find(at => at.toUpperCase().trim() === normalizedTerm);
-                      if (match) {
-                          counts[match] = (counts[match] || 0) + 1;
-                      }
-                  });
-              }
-          });
-          setTermCounts(counts);
-      } catch (e) {
-          console.error("Error calculating indexing term counts:", e);
-      }
+    const terms = await dbService.listarTerminosIndizacion();
+    setAvailableTerms(terms);
   };
 
   const loadAuthorities = async () => {
-      // Depurar automáticamente autoridades huérfanas (sin registros asociados en el catálogo)
-      await dbService.depurarAutoridadesHuerfanas();
-      const auths = await dbService.listarAutoridades();
-      setAuthorities(auths);
-      try {
-          const allRecursos = await dbService.listarRecursos();
-          const counts: Record<string, number> = {};
-          const types: Record<string, TipoResponsabilidad> = {};
-          auths.forEach(auth => {
-              counts[auth] = 0;
-          });
-          allRecursos.forEach(r => {
-              if (r.responsabilidad_principal?.nombre) {
-                  const name = r.responsabilidad_principal.nombre.trim();
-                  const match = auths.find(a => a.toLowerCase().trim() === name.toLowerCase());
-                  if (match) {
-                      counts[match] = (counts[match] || 0) + 1;
-                      if (r.responsabilidad_principal.tipo) {
-                          types[match] = r.responsabilidad_principal.tipo;
-                      }
-                  }
-              }
-              if (r.responsabilidad_secundaria) {
-                  r.responsabilidad_secundaria.forEach(sec => {
-                      if (sec.nombre) {
-                          const name = sec.nombre.trim();
-                          const match = auths.find(a => a.toLowerCase().trim() === name.toLowerCase());
-                          if (match) {
-                              counts[match] = (counts[match] || 0) + 1;
-                              if (sec.tipo && !types[match]) {
-                                  types[match] = sec.tipo;
-                              }
-                          }
-                      }
-                  });
-              }
-          });
-          try {
-              const persistedTypes = await dbService.obtenerTiposAutoridades();
-              auths.forEach(auth => {
-                  const norm = auth.toLowerCase().trim();
-                  if (persistedTypes[norm]) {
-                      types[auth] = persistedTypes[norm];
-                  }
-              });
-          } catch (err) {
-              // fallback
-          }
-          setAuthorityCounts(counts);
-          setAuthorityTypes(types);
-      } catch (e) {
-          console.error("Error calculating authority counts:", e);
-      }
+    const auths = await dbService.listarAutoridades();
+    setAuthorities(auths);
+    setAuthoritiesDetailLoaded(false);
   };
 
   const getAuthorityType = (auth: string): TipoResponsabilidad => {
@@ -408,94 +519,76 @@ const Catalog: React.FC<CatalogProps> = ({ initialStep = 'list' }) => {
       return 'AUTOR';
   };
 
-  // Solo recargar recursos cuando cambie el término de búsqueda de recursos
+  // Activar indexación en memoria al buscar y reiniciar paginación
   useEffect(() => {
-    loadRecursos();
+    if (search && !hasSearched) {
+      setHasSearched(true);
+    }
     setVisibleCount(20);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [search]);
+  }, [search, hasSearched]);
 
-  // Cargar índices y autoridades únicamente al montar el componente
+  // Carga inicial única al montar el componente (sin recalcular conteos ni depurar huérfanos en la apertura)
   useEffect(() => {
-    loadIndices();
-    loadAuthorities();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    let active = true;
+    const loadInitialCatalog = async () => {
+      const [recursosData, termsData, authsData] = await Promise.all([
+        dbService.listarRecursos(),
+        dbService.listarTerminosIndizacion(),
+        dbService.listarAutoridades(),
+      ]);
+      if (!active) return;
+      setAllRecursos(recursosData);
+      setAvailableTerms(termsData);
+      setAuthorities(authsData);
+    };
+    loadInitialCatalog();
+    return () => { active = false; };
   }, []);
 
-  // --- HELPERS FORMULARIO ---
+  // Sincronizar tipos persistidos y depuración de huérfanos solo al entrar a Control de Autoridades
+  useEffect(() => {
+    if (view !== 'authorities' || authoritiesDetailLoaded) return;
+    let active = true;
+    const syncAuthoritiesDetail = async () => {
+      try {
+        await dbService.depurarAutoridadesHuerfanas();
+        const [auths, persistedTypes] = await Promise.all([
+          dbService.listarAutoridades(),
+          dbService.obtenerTiposAutoridades(allRecursos),
+        ]);
+        if (!active) return;
+        setAuthorities(auths);
+        setPersistedAuthorityTypes(persistedTypes);
+        setAuthoritiesDetailLoaded(true);
+      } catch (e) {
+        console.error("Error al sincronizar detalle de autoridades:", e);
+      }
+    };
+    syncAuthoritiesDetail();
+    return () => { active = false; };
+  }, [view, authoritiesDetailLoaded, allRecursos]);
+
+  // --- HELPERS DEL FORMULARIO ---
   const addRespSecundaria = () => setRespSecundarias([...respSecundarias, { tipo: 'AUTOR', nombre: '' }]);
   const updateRespSecundaria = (idx: number, field: keyof Responsabilidad, val: string) => {
-      const copy = [...respSecundarias];
-      // @ts-ignore
-      copy[idx][field] = val;
-      setRespSecundarias(copy);
+      setRespSecundarias(prev =>
+          prev.map((item, i) => (i === idx ? { ...item, [field]: val } : item))
+      );
   };
   const removeRespSecundaria = (idx: number) => setRespSecundarias(respSecundarias.filter((_, i) => i !== idx));
 
-  const addNota = () => setNotas([...notas, '']);
-  const updateNota = (idx: number, val: string) => {
-      const copy = [...notas];
-      copy[idx] = val;
-      setNotas(copy);
-  };
-  const removeNota = (idx: number) => setNotas(notas.filter((_, i) => i !== idx));
-
-  const addContenido = () => setContenido([...contenido, '']);
-  const updateContenido = (idx: number, val: string) => {
-      const copy = [...contenido];
-      copy[idx] = val;
-      setContenido(copy);
-  };
-  const removeContenido = (idx: number) => setContenido(contenido.filter((_, i) => i !== idx));
-
-  const addColeccion = () => setColeccion([...coleccion, '']);
-  const updateColeccion = (idx: number, val: string) => {
-      const copy = [...coleccion];
-      copy[idx] = val;
-      setColeccion(copy);
-  };
-  const removeColeccion = (idx: number) => setColeccion(coleccion.filter((_, i) => i !== idx));
-
-  // Helpers para nuevos subcampos repetibles
-  const addLugar = () => setLugares([...lugares, '']);
-  const updateLugar = (idx: number, val: string) => {
-      const copy = [...lugares];
-      copy[idx] = val;
-      setLugares(copy);
-  };
-  const removeLugar = (idx: number) => setLugares(lugares.filter((_, i) => i !== idx));
-
-  const addEditor = () => setEditores([...editores, '']);
-  const updateEditor = (idx: number, val: string) => {
-      const copy = [...editores];
-      copy[idx] = val;
-      setEditores(copy);
-  };
-  const removeEditor = (idx: number) => setEditores(editores.filter((_, i) => i !== idx));
-
-  const addFecha = () => setFechas([...fechas, '']);
-  const updateFecha = (idx: number, val: string) => {
-      const copy = [...fechas];
-      copy[idx] = val;
-      setFechas(copy);
-  };
-  const removeFecha = (idx: number) => setFechas(fechas.filter((_, i) => i !== idx));
-
-  const addNumeroNormalizado = () => setNumerosNormalizados([...numerosNormalizados, '']);
-  const updateNumeroNormalizado = (idx: number, val: string) => {
-      const copy = [...numerosNormalizados];
-      copy[idx] = val;
-      setNumerosNormalizados(copy);
-  };
-  const removeNumeroNormalizado = (idx: number) => setNumerosNormalizados(numerosNormalizados.filter((_, i) => i !== idx));
-
-  const addTema = () => setTemas([...temas, '']);
-  const updateTema = (idx: number, val: string) => {
-      const copy = [...temas];
-      copy[idx] = val;
-      setTemas(copy);
-  };
-  const removeTema = (idx: number) => setTemas(temas.filter((_, i) => i !== idx));
+  const { add: addNota, update: updateNota, remove: removeNota } = createStringListHandlers(setNotas);
+  const { add: addContenido, update: updateContenido, remove: removeContenido } = createStringListHandlers(setContenido);
+  const { add: addColeccion, update: updateColeccion, remove: removeColeccion } = createStringListHandlers(setColeccion);
+  const { add: addLugar, update: updateLugar, remove: removeLugar } = createStringListHandlers(setLugares);
+  const { add: addEditor, update: updateEditor, remove: removeEditor } = createStringListHandlers(setEditores);
+  const { add: addFecha, update: updateFecha, remove: removeFecha } = createStringListHandlers(setFechas);
+  const {
+      add: addNumeroNormalizado,
+      update: updateNumeroNormalizado,
+      remove: removeNumeroNormalizado
+  } = createStringListHandlers(setNumerosNormalizados);
+  const { add: addTema, update: updateTema, remove: removeTema } = createStringListHandlers(setTemas);
 
   const addInventario = () => setInventarios([...inventarios, { inventario: '', ubicacion: '', estado: EstadoRecurso.DISPONIBLE }]);
   
@@ -540,7 +633,7 @@ const Catalog: React.FC<CatalogProps> = ({ initialStep = 'list' }) => {
           let maxDigitLen = 1;
           let commonPrefix = '';
 
-          recursos.forEach(r => {
+          allRecursos.forEach(r => {
               r.ejemplares?.forEach(e => {
                   const match = e.inventario.trim().match(/^(.*?)(\d+)$/);
                   if (match) {
@@ -590,7 +683,7 @@ const Catalog: React.FC<CatalogProps> = ({ initialStep = 'list' }) => {
   const removeInventario = (idx: number) => {
       const invToDelete = inventarios[idx].inventario.trim();
       if (editingId && invToDelete !== '') {
-          const recursoOriginal = recursos.find(r => r.id === editingId);
+          const recursoOriginal = allRecursos.find(r => r.id === editingId);
           const ejemplarOriginal = recursoOriginal?.ejemplares.find(e => e.inventario === invToDelete);
           if (ejemplarOriginal) {
               if (ejemplarOriginal.estado === EstadoRecurso.PRESTADO) {
@@ -687,7 +780,7 @@ const Catalog: React.FC<CatalogProps> = ({ initialStep = 'list' }) => {
 
       // 5. Validar si ejemplares prestados están siendo eliminados o alterados
       if (editingId) {
-          const recursoOriginal = recursos.find(r => r.id === editingId);
+          const recursoOriginal = allRecursos.find(r => r.id === editingId);
           if (recursoOriginal) {
               const ejemplaresPrestadosOriginales = recursoOriginal.ejemplares.filter(e => e.estado === EstadoRecurso.PRESTADO);
               for (const ejemplar of ejemplaresPrestadosOriginales) {
@@ -710,7 +803,7 @@ const Catalog: React.FC<CatalogProps> = ({ initialStep = 'list' }) => {
       let nuevosEjemplares: Ejemplar[] = [];
       if (editingId) {
           // Buscar el recurso original para preservar estados de ejemplares existentes
-          const recursoOriginal = recursos.find(r => r.id === editingId);
+          const recursoOriginal = allRecursos.find(r => r.id === editingId);
           nuevosEjemplares = inventarios.filter(i => i.inventario.trim() !== '').map(invObj => {
               const ejemplarExistente = recursoOriginal?.ejemplares.find(e => e.inventario === invObj.inventario);
               const estadoFinal = invObj.estado || ejemplarExistente?.estado || EstadoRecurso.DISPONIBLE;
@@ -788,6 +881,7 @@ const Catalog: React.FC<CatalogProps> = ({ initialStep = 'list' }) => {
   const resetForm = () => {
       setEditingId(null);
       setFormError(null);
+      setZ3950ImportedBanner(false);
       setTitulo(''); setMencionResponsabilidad(''); setVarianteTitulo(''); setTituloUniforme(''); setTituloClave('');
       setRespPrincipal({ tipo: 'AUTOR', nombre: '' });
       setRespSecundarias([]);
@@ -815,88 +909,21 @@ const Catalog: React.FC<CatalogProps> = ({ initialStep = 'list' }) => {
       setTituloClave(recurso.titulo_clave || '');
       setRespPrincipal(recurso.responsabilidad_principal);
       setRespSecundarias(recurso.responsabilidad_secundaria || []);
-      // Load lugares
-      let initialLugares: string[] = [''];
-      if (recurso.lugar_publicacion) {
-          if (Array.isArray(recurso.lugar_publicacion)) {
-              initialLugares = recurso.lugar_publicacion.length > 0 ? recurso.lugar_publicacion : [''];
-          } else if (typeof recurso.lugar_publicacion === 'string') {
-              initialLugares = [recurso.lugar_publicacion];
-          }
-      }
-      setLugares(initialLugares);
-
-      // Load editores
-      let initialEditores: string[] = [''];
-      if (recurso.editor) {
-          if (Array.isArray(recurso.editor)) {
-              initialEditores = recurso.editor.length > 0 ? recurso.editor : [''];
-          } else if (typeof recurso.editor === 'string') {
-              initialEditores = [recurso.editor];
-          }
-      } else if ((recurso as any).editorial) {
-          if (Array.isArray((recurso as any).editorial)) {
-              initialEditores = (recurso as any).editorial.length > 0 ? (recurso as any).editorial : [''];
-          } else if (typeof (recurso as any).editorial === 'string') {
-              initialEditores = [(recurso as any).editorial];
-          }
-      }
-      setEditores(initialEditores);
-
-      // Load fechas
-      let initialFechas: string[] = [''];
-      if (recurso.fecha) {
-          if (Array.isArray(recurso.fecha)) {
-              initialFechas = recurso.fecha.length > 0 ? recurso.fecha : [''];
-          } else if (typeof recurso.fecha === 'string') {
-              initialFechas = [recurso.fecha];
-          }
-      } else if ((recurso as any).anio) {
-          if (Array.isArray((recurso as any).anio)) {
-              initialFechas = (recurso as any).anio.length > 0 ? (recurso as any).anio : [''];
-          } else if (typeof (recurso as any).anio === 'string') {
-              initialFechas = [(recurso as any).anio];
-          }
-      }
-      setFechas(initialFechas);
+      // Cargar lugares, editores y fechas (compatibilidad con esquema legado)
+      setLugares(toEditableArray(recurso.lugar_publicacion));
+      setEditores(toEditableArray(recurso.editor, (recurso as any).editorial));
+      setFechas(toEditableArray(recurso.fecha, (recurso as any).anio));
       setEdicion(recurso.edicion || '');
       setExtension(recurso.extension || (recurso as any).paginas || '');
       setOtrosDetallesFisicos(recurso.otros_detalles_fisicos || (recurso as any).ilustraciones || '');
       setDimensiones(recurso.dimensiones || '');
       setMaterialComplementario(recurso.material_complementario || '');
-      let initialColeccion: string[] = [''];
-      if (recurso.coleccion) {
-          if (Array.isArray(recurso.coleccion)) {
-              initialColeccion = recurso.coleccion.length > 0 ? recurso.coleccion : [''];
-          } else if (typeof recurso.coleccion === 'string') {
-              initialColeccion = [recurso.coleccion];
-          }
-      }
-      setColeccion(initialColeccion);
-      setNotas(recurso.notas && recurso.notas.length > 0 ? recurso.notas : ['']);
-      setContenido(recurso.contenido && recurso.contenido.length > 0 ? recurso.contenido : ['']);
-      
-      let initialNormalizados: string[] = [''];
-      if (recurso.numero_normalizado) {
-          if (Array.isArray(recurso.numero_normalizado)) {
-              initialNormalizados = recurso.numero_normalizado.length > 0 ? recurso.numero_normalizado : [''];
-          }
-      } else if ((recurso as any).isbn) {
-          const legIsbn = (recurso as any).isbn;
-          if (Array.isArray(legIsbn)) {
-              initialNormalizados = legIsbn.length > 0 ? legIsbn : [''];
-          } else if (typeof legIsbn === 'string') {
-              initialNormalizados = [legIsbn];
-          }
-      } else if ((recurso as any).issn) {
-          const legIssn = (recurso as any).issn;
-          if (Array.isArray(legIssn)) {
-              initialNormalizados = legIssn.length > 0 ? legIssn : [''];
-          } else if (typeof legIssn === 'string') {
-              initialNormalizados = [legIssn];
-          }
-      }
-      setNumerosNormalizados(initialNormalizados);
+      setColeccion(toEditableArray(recurso.coleccion));
+      setNotas(toEditableArray(recurso.notas));
+      setContenido(toEditableArray(recurso.contenido));
+      setNumerosNormalizados(
+          toEditableArray(recurso.numero_normalizado, (recurso as any).isbn, (recurso as any).issn)
+      );
 
       setFrecuencia(recurso.frecuencia || '');
       setVolumenNumero(recurso.volumen_numero || '');
@@ -918,14 +945,10 @@ const Catalog: React.FC<CatalogProps> = ({ initialStep = 'list' }) => {
       setDimensiones3d(recurso.dimensiones_3d || '');
       setTesis(recurso.tesis || '');
 
-      setTemas(recurso.temas && recurso.temas.length > 0 ? recurso.temas : ['']);
+      setTemas(toEditableArray(recurso.temas));
       setInventarios(recurso.ejemplares.map(e => ({ inventario: e.inventario, ubicacion: e.ubicacion || '', estado: e.estado })));
       setView('form');
-      window.scrollTo({ top: 0, behavior: 'instant' });
-      const mainContainer = document.querySelector('.overflow-y-auto');
-      if (mainContainer) {
-        mainContainer.scrollTop = 0;
-      }
+      scrollPageToTop('instant');
   };
 
   const handleDuplicate = () => {
@@ -939,11 +962,7 @@ const Catalog: React.FC<CatalogProps> = ({ initialStep = 'list' }) => {
           }
       ]);
       setFormError(null);
-      window.scrollTo({ top: 0, behavior: 'smooth' });
-      const mainContainer = document.querySelector('.overflow-y-auto');
-      if (mainContainer) {
-          mainContainer.scrollTo({ top: 0, behavior: 'smooth' });
-      }
+      scrollPageToTop('smooth');
   };
 
   const handleDelete = (recurso: Recurso) => {
@@ -983,12 +1002,9 @@ const Catalog: React.FC<CatalogProps> = ({ initialStep = 'list' }) => {
 
   const handleSelectMaterial = (type: string) => {
       setTipoMaterial(type);
+      setZ3950ImportedBanner(false);
       setView('form');
-      window.scrollTo({ top: 0, behavior: 'instant' });
-      const mainContainer = document.querySelector('.overflow-y-auto');
-      if (mainContainer) {
-        mainContainer.scrollTop = 0;
-      }
+      scrollPageToTop('instant');
       // Inicializar campos repetibles con al menos un input vacío
       setLugares(['']);
       setEditores(['']);
@@ -998,6 +1014,52 @@ const Catalog: React.FC<CatalogProps> = ({ initialStep = 'list' }) => {
       setNumerosNormalizados(['']);
       setTemas(['']);
       setInventarios([{ inventario: '', ubicacion: '', estado: EstadoRecurso.DISPONIBLE }]);
+  };
+
+  const handleImportFromZ3950 = (data: Omit<Recurso, 'id'>) => {
+      setTipoMaterial(data.tipo_material || tipoMaterial || 'Libro');
+      setView('form');
+      scrollPageToTop('instant');
+      setTitulo(data.titulo || '');
+      setMencionResponsabilidad(data.mencion_responsabilidad || '');
+      setVarianteTitulo(data.variante_titulo || '');
+      setTituloUniforme(data.titulo_uniforme || '');
+      setTituloClave(data.titulo_clave || '');
+      setRespPrincipal(
+          data.responsabilidad_principal?.nombre
+              ? data.responsabilidad_principal
+              : { tipo: 'AUTOR', nombre: '' }
+      );
+      setRespSecundarias(data.responsabilidad_secundaria || []);
+      setLugares(data.lugar_publicacion && data.lugar_publicacion.length > 0 ? data.lugar_publicacion : ['']);
+      setEditores(data.editor && data.editor.length > 0 ? data.editor : ['']);
+      setFechas(data.fecha && data.fecha.length > 0 ? data.fecha : ['']);
+      setEdicion(data.edicion || '');
+      setExtension(data.extension || '');
+      setOtrosDetallesFisicos(data.otros_detalles_fisicos || '');
+      setDimensiones(data.dimensiones || '');
+      setMaterialComplementario(data.material_complementario || '');
+      setColeccion(data.coleccion && data.coleccion.length > 0 ? data.coleccion : ['']);
+      setNotas(data.notas && data.notas.length > 0 ? data.notas : ['']);
+      setContenido(data.contenido && data.contenido.length > 0 ? data.contenido : ['']);
+      setNumerosNormalizados(
+          data.numero_normalizado && data.numero_normalizado.length > 0 ? data.numero_normalizado : ['']
+      );
+      setUrlRecurso(data.url_recurso || '');
+      setFrecuencia(data.frecuencia || '');
+      setVolumenNumero(data.volumen_numero || '');
+      setExistencias(data.existencias || '');
+      setEscala(data.escala || '');
+      setProyeccion(data.proyeccion || '');
+      setCoordenadas(data.coordenadas || '');
+      setInstrumentacion(data.instrumentacion || '');
+      setClaveTono(data.clave_tono || '');
+      setTesis(data.tesis || '');
+      setTemas(data.temas && data.temas.length > 0 ? data.temas : ['']);
+      // Conservar vacíos el inventario local y la ubicación / clasificación CDU/CDD
+      setInventarios([{ inventario: '', ubicacion: '', estado: EstadoRecurso.DISPONIBLE }]);
+      setFormError(null);
+      setZ3950ImportedBanner(true);
   };
 
   const handleDeleteTerm = (term: string) => {
@@ -1065,8 +1127,8 @@ const Catalog: React.FC<CatalogProps> = ({ initialStep = 'list' }) => {
               try {
                   await dbService.eliminarAutoridad(authority);
                   setConfirmModal(prev => ({ ...prev, isOpen: false }));
-                  await loadAuthorities();
                   await loadRecursos();
+                  await loadAuthorities();
               } catch (error: any) {
                   setConfirmModal(prev => ({ ...prev, isOpen: false }));
                   setAlertModal({
@@ -1102,8 +1164,8 @@ const Catalog: React.FC<CatalogProps> = ({ initialStep = 'list' }) => {
       try {
           await dbService.actualizarAutoridad(oldAuthority, newAuthority, tipo);
           setEditAuthorityModal({ isOpen: false, oldAuthority: '', newAuthority: '', tipo: 'AUTOR' });
-          await loadAuthorities();
           await loadRecursos();
+          await loadAuthorities();
       } catch (error: any) {
           setEditAuthorityModal({ isOpen: false, oldAuthority: '', newAuthority: '', tipo: 'AUTOR' });
           setAlertModal({
@@ -1122,10 +1184,28 @@ const Catalog: React.FC<CatalogProps> = ({ initialStep = 'list' }) => {
           <h2 className="text-2xl font-bold text-gray-800 tracking-tight">Catálogo unificado</h2>
         </div>
         {(view === 'list' || view === 'indices' || view === 'authorities') && (
-          <div className="flex gap-3">
+          <div className="flex items-center gap-3">
+             {view === 'list' && (
+               <button
+                 type="button"
+                 onClick={() => {
+                   setIsPrintSelectMode(prev => {
+                     if (prev) setSelectedPrintIds([]);
+                     return !prev;
+                   });
+                 }}
+                 className={`h-10 px-4 rounded font-medium border shadow-sm transition inline-flex items-center ${
+                   isPrintSelectMode
+                     ? 'bg-blue-600 text-white border-blue-600 hover:bg-blue-700'
+                     : 'bg-white text-gray-700 border-gray-300 hover:bg-gray-50'
+                 }`}
+               >
+                 {isPrintSelectMode ? 'Salir de selección' : 'Imprimir signaturas'}
+               </button>
+             )}
              <button 
                 onClick={() => { resetForm(); setView('select_type'); }}
-                className="bg-green-600 text-white px-4 py-2 rounded shadow hover:bg-green-700 font-medium"
+                className="h-10 bg-green-600 text-white px-4 rounded shadow hover:bg-green-700 font-medium inline-flex items-center"
                 id="btn-nuevo-registro"
             >
                 + Nuevo registro
@@ -1135,7 +1215,7 @@ const Catalog: React.FC<CatalogProps> = ({ initialStep = 'list' }) => {
         {(view === 'select_type' || view === 'form') && (
             <button 
                 onClick={() => { setView('list'); resetForm(); }}
-                className="px-4 py-2 rounded font-medium bg-gray-200 text-gray-800 hover:bg-gray-300 transition duration-150"
+                className="h-10 px-4 rounded font-medium bg-gray-200 text-gray-800 hover:bg-gray-300 transition duration-150 inline-flex items-center"
                 id="btn-volver-listado"
             >
                 Volver al Catálogo
@@ -1165,10 +1245,8 @@ const Catalog: React.FC<CatalogProps> = ({ initialStep = 'list' }) => {
                 }`}
               >
                   🏷️ Términos de Indización
-                  <span className={`text-xs px-2 py-0.5 rounded-full font-mono font-normal border transition-colors duration-150 ${
-                    view === 'indices' 
-                      ? 'bg-white/20 text-white border-white/25' 
-                      : 'bg-blue-950/60 text-blue-200 border-blue-800/40'
+                  <span className={`text-xs font-normal tabular-nums transition-colors duration-150 ${
+                    view === 'indices' ? 'text-gray-200' : 'text-gray-400'
                   }`}>
                     {availableTerms.length}
                   </span>
@@ -1182,10 +1260,8 @@ const Catalog: React.FC<CatalogProps> = ({ initialStep = 'list' }) => {
                 }`}
               >
                   👤 Control de Autoridades
-                  <span className={`text-xs px-2 py-0.5 rounded-full font-mono font-normal border transition-colors duration-150 ${
-                    view === 'authorities' 
-                      ? 'bg-white/20 text-white border-white/25' 
-                      : 'bg-blue-950/60 text-blue-200 border-blue-800/40'
+                  <span className={`text-xs font-normal tabular-nums transition-colors duration-150 ${
+                    view === 'authorities' ? 'text-gray-200' : 'text-gray-400'
                   }`}>
                     {authorities.length}
                   </span>
@@ -1227,22 +1303,52 @@ const Catalog: React.FC<CatalogProps> = ({ initialStep = 'list' }) => {
                 <div className="bg-purple-50/50 p-3 rounded-lg border border-purple-100/50 text-center">
                     <span className="block text-xs text-gray-500 uppercase font-semibold">Ejemplares físicos</span>
                     <span className="text-xl font-bold text-purple-900">
-                        {recursos.reduce((acc, r) => acc + r.ejemplares.length, 0)}
+                        {recursosStats.totalEjemplares}
                     </span>
                 </div>
                 <div className="bg-green-50/50 p-3 rounded-lg border border-green-100/50 text-center">
                     <span className="block text-xs text-gray-500 uppercase font-semibold">Disponibles</span>
                     <span className="text-xl font-bold text-green-900">
-                        {recursos.reduce((acc, r) => acc + r.ejemplares.filter(e => e.estado === EstadoRecurso.DISPONIBLE).length, 0)}
+                        {recursosStats.disponibles}
                     </span>
                 </div>
                 <div className="bg-red-50/50 p-3 rounded-lg border border-red-100/50 text-center">
                     <span className="block text-xs text-gray-500 uppercase font-semibold">Fuera de servicio / Prestados</span>
                     <span className="text-xl font-bold text-red-900">
-                        {recursos.reduce((acc, r) => acc + r.ejemplares.filter(e => e.estado !== EstadoRecurso.DISPONIBLE).length, 0)}
+                        {recursosStats.noDisponibles}
                     </span>
                 </div>
             </div>
+
+            {/* Barra de selección para impresión de signaturas (3 x 3 cm) */}
+            {isPrintSelectMode && (
+              <div className="bg-blue-50 border border-blue-200 rounded-xl p-3.5 flex flex-wrap items-center justify-between gap-3 shadow-xs">
+                <div className="flex items-center gap-3">
+                  <span className="text-xs font-semibold text-blue-900">
+                    {selectedPrintIds.length}{' '}
+                    {selectedPrintIds.length === 1 ? 'registro seleccionado' : 'registros seleccionados'}
+                  </span>
+                  {selectedPrintIds.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedPrintIds([])}
+                      className="px-2 py-1 text-xs font-medium text-gray-600 hover:text-gray-900 underline"
+                    >
+                      Limpiar
+                    </button>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  disabled={selectedPrintIds.length === 0}
+                  onClick={() => setIsSignaturasModalOpen(true)}
+                  className="px-4 py-1.5 text-xs font-semibold bg-blue-600 text-white rounded-lg hover:bg-blue-700 disabled:bg-gray-300 disabled:cursor-not-allowed shadow-xs transition flex items-center gap-1.5"
+                >
+                  <span>🖨️</span> Vista previa A4
+                </button>
+              </div>
+            )}
 
             {/* Listado de Registros Bibliográficos + búsqueda */}
             {recursos.length === 0 ? (
@@ -1260,10 +1366,27 @@ const Catalog: React.FC<CatalogProps> = ({ initialStep = 'list' }) => {
                             const dispEjemplares = l.ejemplares.filter(e => e.estado === EstadoRecurso.DISPONIBLE).length;
                             const esDisponible = dispEjemplares > 0;
                             const tituloAMostrar = (!l.titulo || l.titulo === 'Título Desconocido') ? (l.titulo_clave || l.titulo || 'Título Desconocido') : l.titulo;
-
+                            const isSelectedForPrint = selectedPrintIds.includes(l.id);
 
                         return (
-                            <div key={l.id} className="bg-white hover:shadow-md transition-shadow duration-200 rounded-xl border border-gray-200 p-5 md:p-6 shadow-sm flex flex-col md:flex-row justify-between gap-6">
+                            <div
+                              key={l.id}
+                              className={`rounded-xl border p-5 md:p-6 shadow-sm flex flex-col md:flex-row justify-between gap-6 transition-all duration-200 ${
+                                isPrintSelectMode && isSelectedForPrint
+                                  ? 'bg-blue-50/30 border-blue-400 ring-2 ring-blue-100'
+                                  : 'bg-white border-gray-200 hover:shadow-md'
+                              }`}
+                            >
+                                {isPrintSelectMode && (
+                                  <div className="flex items-start pt-1">
+                                    <input
+                                      type="checkbox"
+                                      checked={isSelectedForPrint}
+                                      onChange={() => togglePrintSelection(l.id)}
+                                      className="w-5 h-5 rounded border-gray-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
+                                    />
+                                  </div>
+                                )}
                                 <ImagenRegistro 
                                   tipoMaterial={l.tipo_material} 
                                   titulo={tituloAMostrar}
@@ -1571,7 +1694,7 @@ const Catalog: React.FC<CatalogProps> = ({ initialStep = 'list' }) => {
                                                                     {e.inventario}
                                                                 </span>
                                                                 {e.ubicacion && (
-                                                                    <span className="text-gray-500 ml-1.5 italic text-[11px]" title={`Ubicación: ${e.ubicacion}`}>
+                                                                    <span className="text-gray-500 ml-1.5 italic text-[11px]">
                                                                         {e.ubicacion}
                                                                     </span>
                                                                 )}
@@ -1840,9 +1963,21 @@ const Catalog: React.FC<CatalogProps> = ({ initialStep = 'list' }) => {
 
       {/* VISTA: SELECCIÓN DE TIPO DE MATERIAL */}
       {view === 'select_type' && (
-          <div className="max-w-4xl mx-auto text-center">
-              <h3 className="text-xl font-bold text-gray-750 mb-8 font-sans">Seleccione el tipo de material a catalogar</h3>
-              <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+          <div className="max-w-4xl mx-auto">
+              <div className="flex flex-wrap justify-between items-center gap-3 mb-8">
+                  <h3 className="text-xl font-bold text-gray-750 font-sans">Seleccione el tipo de material a catalogar</h3>
+                  <button
+                      type="button"
+                      onClick={() => setIsZ3950ModalOpen(true)}
+                      className="px-4 py-2 rounded-lg text-sm font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100 hover:border-indigo-300 transition shadow-xs flex items-center gap-2"
+                      id="btn-buscar-z3950-select"
+                      title="Consultar servidores Z39.50 de catálogos online para importar datos bibliográficos"
+                  >
+                      <span>🌐</span>
+                      <span>Buscar en Internet</span>
+                  </button>
+              </div>
+              <div className="grid grid-cols-2 md:grid-cols-4 gap-4 text-center">
                   {[
                       { name: 'Libro', emoji: '📕' },
                       { name: 'Publicación seriada', emoji: '📰' },
@@ -1872,11 +2007,38 @@ const Catalog: React.FC<CatalogProps> = ({ initialStep = 'list' }) => {
       {/* VISTA: FORMULARIO DE CARGA */}
       {view === 'form' && (
         <div className="max-w-4xl mx-auto">
-              <div className="flex justify-between items-center mb-4 border-b border-gray-200 pb-3">
+              <div className="flex flex-wrap justify-between items-center gap-3 mb-4 border-b border-gray-200 pb-3">
                   <h3 className="text-xl font-bold text-gray-800 tracking-tight">
                       {editingId ? `Editar registro: ${tipoMaterial}` : `Hoja de Carga: ${tipoMaterial}`}
                   </h3>
+                  {!editingId && (
+                      <button
+                          type="button"
+                          onClick={() => setIsZ3950ModalOpen(true)}
+                          className="px-4 py-2 rounded-lg text-sm font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100 hover:border-indigo-300 transition shadow-xs flex items-center gap-2"
+                          id="btn-buscar-z3950"
+                          title="Consultar servidores Z39.50 (BNMM u otros catálogos) para importar datos bibliográficos"
+                      >
+                          <span>🌐</span>
+                          <span>Buscar en Internet</span>
+                      </button>
+                  )}
               </div>
+
+              {z3950ImportedBanner && (
+                  <div className="mb-4 p-3.5 bg-emerald-50 border border-emerald-200 text-emerald-900 rounded-lg text-sm flex items-center justify-between gap-3">
+                      <span>
+                          ✅ <strong>Registro importado mediante Z39.50.</strong> Revisa los metadatos y completa el <strong>Nro. de Inventario</strong> y la <strong>Ubicación</strong> local antes de guardar.
+                      </span>
+                      <button
+                          type="button"
+                          onClick={() => setZ3950ImportedBanner(false)}
+                          className="text-emerald-700 hover:text-emerald-900 font-bold px-1.5"
+                      >
+                          ✕
+                      </button>
+                  </div>
+              )}
 
               {formError && (
                   <div className="mb-6 p-4 bg-red-100 border border-red-200 text-red-700 rounded font-medium">
@@ -2755,6 +2917,19 @@ const Catalog: React.FC<CatalogProps> = ({ initialStep = 'list' }) => {
               </div>
           </div>
       )}
+      {/* MODAL: BÚSQUEDA Z39.50 */}
+      <Z3950SearchModal
+          isOpen={isZ3950ModalOpen}
+          onClose={() => setIsZ3950ModalOpen(false)}
+          onImportRecord={handleImportFromZ3950}
+      />
+
+      {/* MODAL: IMPRESIÓN DE SIGNATURAS TOPOGRÁFICAS (3 x 3 cm · A4) */}
+      <SignaturasPrintModal
+          isOpen={isSignaturasModalOpen}
+          recursos={selectedPrintRecursos}
+          onClose={() => setIsSignaturasModalOpen(false)}
+      />
     </div>
   );
 };

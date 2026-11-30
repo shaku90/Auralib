@@ -5,10 +5,9 @@ import logoImg from '../assets/logo.png';
 interface NavbarProps {
   currentPage: string;
   onNavigate: (page: string) => void;
-  libraryName?: string;
 }
 
-const Navbar: React.FC<NavbarProps> = ({ currentPage, onNavigate, libraryName }) => {
+const Navbar: React.FC<NavbarProps> = ({ currentPage, onNavigate }) => {
   const [logoError, setLogoError] = useState(false);
 
   const links = [
@@ -21,7 +20,7 @@ const Navbar: React.FC<NavbarProps> = ({ currentPage, onNavigate, libraryName })
   ];
 
   return (
-    <nav className="bg-black shadow-md shrink-0 z-50">
+    <nav className="bg-black shadow-md shrink-0 z-50 select-none">
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
         <div className="flex justify-between h-16">
           <div className="flex items-center">
@@ -33,6 +32,7 @@ const Navbar: React.FC<NavbarProps> = ({ currentPage, onNavigate, libraryName })
                 <img
                   src={logoImg}
                   alt="Auralib"
+                  draggable={false}
                   className="h-6 sm:h-7 w-auto object-contain"
                   onError={() => setLogoError(true)}
                 />

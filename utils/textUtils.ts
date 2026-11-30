@@ -13,95 +13,66 @@ export const normalizarTexto = (texto: string): string => {
     .replace(/[\u0300-\u036f]/g, "");
 };
 
+const OPEN_DATE_TAIL_REGEX = /(?:\b|\()(?:\d{1,4}|ca\.\s*\d{1,4}|fl\.\s*\d{1,4})\s*-\s*[\s\/\,;:._]*$/i;
+const OPEN_DATE_NORMALIZE_REGEX = /((?:\b|\()(?:\d{1,4}|ca\.\s*\d{1,4}|fl\.\s*\d{1,4}))\s*-\s*$/;
+const OPEN_DATE_CLIP_REGEX = /((?:\b|\()(?:\d{1,4}|ca\.\s*\d{1,4}|fl\.\s*\d{1,4})-).*$/;
+
+/**
+ * Normaliza puntuación inicial/final respetando fechas abiertas de autores vivos (ej: "1968-").
+ */
+const cleanWithOpenDate = (
+  str: string | undefined,
+  leadingRegex: RegExp,
+  abbreviationRegex: RegExp
+): string | undefined => {
+  if (!str) return undefined;
+  let s = str.trim().replace(leadingRegex, '').trim();
+
+  if (OPEN_DATE_TAIL_REGEX.test(s)) {
+    // Quitar únicamente puntuación externa tras el guion (ej: "1968-." o "1968-,")
+    s = s.replace(/[\s\/\,;:._]+$/, '').trim();
+    s = s.replace(OPEN_DATE_NORMALIZE_REGEX, '$1-');
+    if (!s.endsWith('-')) {
+      s = s.replace(OPEN_DATE_CLIP_REGEX, '$1').trim();
+    }
+  } else {
+    s = s.replace(/[\s\/\,;:_\-]+$/, '').trim();
+    if (s.endsWith('.') && !abbreviationRegex.test(s)) {
+      s = s.slice(0, -1).replace(/[\s\/\,;:_\-]+$/, '').trim();
+    }
+  }
+
+  return s || undefined;
+};
+
 /**
  * Limpia la puntuación inicial y final estándar en catalogación (ej: " /", " ,", " :", etc.),
  * conservando el guion medio al final cuando se trate de fechas abiertas de autores vivos (ej: "1968-", "ca. 1950-").
  */
-export const cleanPunctuation = (str?: string): string | undefined => {
-  if (!str) return undefined;
-  let s = str.trim();
-  
-  // Limpiar puntuación/espacios iniciales
-  s = s.replace(/^[\s\/\,;:._\-]+/, '').trim();
-  
-  // Proteger fechas abiertas de personas vivas (ej: "1968-", "ca. 1950-", "Alcoba, Laura, 1968-")
-  const hasOpenDate = /(?:\b|\()(?:\d{1,4}|ca\.\s*\d{1,4}|fl\.\s*\d{1,4})\s*-\s*[\s\/\,;:._]*$/i.test(s);
-
-  if (hasOpenDate) {
-    // Quitar únicamente puntuación externa como comas o puntos tras el guion (ej: "1968-." o "1968-,")
-    s = s.replace(/[\s\/\,;:._]+$/, '').trim();
-    s = s.replace(/((?:\b|\()(?:\d{1,4}|ca\.\s*\d{1,4}|fl\.\s*\d{1,4}))\s*-\s*$/, '$1-');
-    if (!s.endsWith('-')) {
-      s = s.replace(/((?:\b|\()(?:\d{1,4}|ca\.\s*\d{1,4}|fl\.\s*\d{1,4})-).*$/, '$1').trim();
-    }
-  } else {
-    // Limpiar puntuación/espacios finales que no sean puntos
-    s = s.replace(/[\s\/\,;:_\-]+$/, '').trim();
-    
-    // Manejo especial del punto final para proteger abreviaturas de catalogación (ej: p., il., col., cm., ed., vol., etc.)
-    if (s.endsWith('.')) {
-      const isAbbreviation = /\b[a-zA-ZáéíóúüñÁÉÍÓÚÜÑ]{1,4}\.$/.test(s);
-      if (!isAbbreviation) {
-        s = s.slice(0, -1).trim();
-        s = s.replace(/[\s\/\,;:_\-]+$/, '').trim();
-      }
-    }
-  }
-  
-  return s || undefined;
-};
+export const cleanPunctuation = (str?: string): string | undefined =>
+  cleanWithOpenDate(str, /^[\s\/\,;:._\-]+/, /\b[a-zA-ZáéíóúüñÁÉÍÓÚÜÑ]{1,4}\.$/);
 
 /**
  * Limpia y normaliza fechas asociadas a autoridades o responsabilidades (MARC 21 subcampo $d),
  * conservando estrictamente el guion medio para autores vivos (ej: "1968-", "ca. 1950-").
  */
-export const cleanAuthorDate = (str?: string): string | undefined => {
-  if (!str) return undefined;
-  let s = str.trim();
-  // Limpiar puntuación inicial no deseada (comas, dos puntos, barras, etc.)
-  s = s.replace(/^[\s\/\,;:._]+/, '').trim();
-  
-  // Proteger y normalizar fechas con guion abierto (autor vivo)
-  const hasOpenDate = /(?:\b|\()(?:\d{1,4}|ca\.\s*\d{1,4}|fl\.\s*\d{1,4})\s*-\s*[\s\/\,;:._]*$/i.test(s);
-  if (hasOpenDate) {
-    s = s.replace(/[\s\/\,;:._]+$/, '').trim();
-    s = s.replace(/((?:\b|\()(?:\d{1,4}|ca\.\s*\d{1,4}|fl\.\s*\d{1,4}))\s*-\s*$/, '$1-');
-    if (!s.endsWith('-')) {
-      s = s.replace(/((?:\b|\()(?:\d{1,4}|ca\.\s*\d{1,4}|fl\.\s*\d{1,4})-).*$/, '$1').trim();
-    }
-  } else {
-    // Si no es fecha abierta, limpiar puntuación final estándar
-    s = s.replace(/[\s\/\,;:_\-]+$/, '').trim();
-    if (s.endsWith('.')) {
-      const isAbbreviation = /\b(ca|c|fl|aprox|a\.C|d\.C)\.$/i.test(s);
-      if (!isAbbreviation) {
-        s = s.slice(0, -1).trim();
-        s = s.replace(/[\s\/\,;:_\-]+$/, '').trim();
-      }
-    }
-  }
-  return s || undefined;
-};
+export const cleanAuthorDate = (str?: string): string | undefined =>
+  cleanWithOpenDate(str, /^[\s\/\,;:._]+/, /\b(ca|c|fl|aprox|a\.C|d\.C)\.$/i);
 
 /**
  * Normaliza y compara dos nombres de autor para detectar si son el mismo.
  */
 export const esAutorDuplicado = (nombre1?: string, nombre2?: string): boolean => {
   if (!nombre1 || !nombre2) return false;
-  
-  const normalizar = (str: string) => {
-    return str
-      .toLowerCase()
-      .normalize("NFD")
-      .replace(/[\u0300-\u036f]/g, "")
-      .replace(/\((autor|coautor|editor|compilador|director|colaborador|otro|corporativa|geografica)\)/gi, "")
-      .replace(/[^a-z0-9]/gi, "")
+
+  const normalizar = (str: string) =>
+    normalizarTexto(str)
+      .replace(/\((autor|coautor|editor|compilador|director|colaborador|otro|corporativa|geografica)\)/gi, '')
+      .replace(/[^a-z0-9]/gi, '')
       .trim();
-  };
 
   const n1 = normalizar(nombre1);
   const n2 = normalizar(nombre2);
 
-  if (!n1 || !n2) return false;
-  return n1 === n2;
+  return Boolean(n1 && n2 && n1 === n2);
 };

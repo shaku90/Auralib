@@ -2,6 +2,7 @@
 import React, { useEffect, useState } from 'react';
 import { dbService } from '../services/dbService';
 import { Prestamo } from '../types';
+import { formatFecha, isVencido } from '../utils/dateUtils';
 
 const Dashboard: React.FC<{onNavigate: (p:string) => void}> = ({onNavigate}) => {
   const [stats, setStats] = useState({ recursos: 0, copias: 0, prestados: 0, usuarios: 0 });
@@ -44,19 +45,6 @@ const Dashboard: React.FC<{onNavigate: (p:string) => void}> = ({onNavigate}) => 
     };
     loadStats();
   }, []);
-
-  const formatFecha = (isoString: string) => {
-    const d = new Date(isoString);
-    return d.toLocaleDateString('es-AR', { day: '2-digit', month: '2-digit', year: 'numeric' });
-  };
-
-  const isVencido = (isoString: string) => {
-    const hoy = new Date();
-    hoy.setHours(0, 0, 0, 0);
-    const fecha = new Date(isoString);
-    fecha.setHours(0, 0, 0, 0);
-    return fecha < hoy;
-  };
 
   return (
     <div className="p-6">

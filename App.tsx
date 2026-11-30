@@ -8,19 +8,11 @@ import Users from './pages/Users';
 import Settings from './pages/Settings';
 import Statistics from './pages/Statistics';
 import { dbService } from './services/dbService';
-import { Configuracion } from './types';
 
 function App() {
   const [currentPage, setCurrentPage] = useState('dashboard');
-  const [config, setConfig] = useState<Configuracion | null>(null);
 
   useEffect(() => {
-    dbService.getConfig().then(loadedConfig => {
-      if (loadedConfig) {
-        setConfig(loadedConfig);
-      }
-    });
-
     // Verificar y ejecutar copia de seguridad automática si corresponde
     dbService.verificarYEjecutarBackupAutomatico().then(result => {
       if (result.ejecutado) {
@@ -54,7 +46,7 @@ function App() {
 
   return (
     <div className="h-screen w-full bg-gray-200 flex flex-col overflow-hidden">
-      <Navbar currentPage={currentPage} onNavigate={setCurrentPage} libraryName={config?.nombre_biblioteca} />
+      <Navbar currentPage={currentPage} onNavigate={setCurrentPage} />
       <div className="flex-1 overflow-y-auto [scrollbar-gutter:stable]">
         <main className="max-w-7xl w-full mx-auto">
           {renderPage()}

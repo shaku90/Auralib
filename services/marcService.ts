@@ -1,8 +1,12 @@
 import { Recurso, Ejemplar, EstadoRecurso, Responsabilidad, TipoResponsabilidad } from '../types';
 import { dbService } from './dbService';
-import { cleanPunctuation, esAutorDuplicado, cleanAuthorDate } from '../utils/textUtils';
-
-export { cleanPunctuation, esAutorDuplicado, cleanAuthorDate };
+import { cleanPunctuation, esAutorDuplicado, cleanAuthorDate, normalizarTexto } from '../utils/textUtils';
+import {
+  detectMarcMaterialType,
+  formatMarcCorporate,
+  formatMarcMeeting,
+  formatMarcPerson,
+} from '../utils/marcUtils';
 
 export function decodeUTF8(bytes: Uint8Array): string {
   const decoder = new TextDecoder('utf-8', { fatal: false });
@@ -110,10 +114,75 @@ export interface ParseResult {
   totalRecordsFound: number;
 }
 
+type NormalizedSubfields = Record<string, string[]>;
+
+/**
+ * Extrae la responsabilidad principal (100/110/111) y las secundarias (700/710/711)
+ * evitando duplicados respecto de la responsabilidad principal y entre secundarias.
+ */
+function extractMarcResponsibilities(
+  fields: Record<string, string[]>,
+  parseFieldSubfields: (rawField: string) => NormalizedSubfields,
+  defaultPrincipalName = ''
+): { responsabilidad_principal: Responsabilidad; responsabilidad_secundaria: Responsabilidad[] } {
+  let responsabilidad_principal: Responsabilidad = { tipo: 'AUTOR', nombre: defaultPrincipalName };
+  const responsabilidad_secundaria: Responsabilidad[] = [];
+
+  const getPerson = (sub: NormalizedSubfields) =>
+    formatMarcPerson({ a: sub['a']?.[0], q: sub['q']?.[0], d: sub['d']?.[0], e: sub['e']?.[0] });
+  const getCorp = (sub: NormalizedSubfields) =>
+    formatMarcCorporate({ a: sub['a']?.[0], b: sub['b'], e: sub['e']?.[0] });
+  const getMeeting = (sub: NormalizedSubfields) =>
+    formatMarcMeeting({ a: sub['a']?.[0], n: sub['n']?.[0], d: sub['d']?.[0], c: sub['c']?.[0], e: sub['e']?.[0] });
+
+  if (fields['100']?.[0]) {
+    const nombre = getPerson(parseFieldSubfields(fields['100'][0]));
+    if (nombre) responsabilidad_principal = { tipo: 'AUTOR', nombre };
+  } else if (fields['110']?.[0]) {
+    const nombre = getCorp(parseFieldSubfields(fields['110'][0]));
+    if (nombre) responsabilidad_principal = { tipo: 'CORPORATIVA', nombre };
+  } else if (fields['111']?.[0]) {
+    const nombre = getMeeting(parseFieldSubfields(fields['111'][0]));
+    if (nombre) responsabilidad_principal = { tipo: 'CORPORATIVA', nombre };
+  }
+
+  const agregarSecundarioUnico = (nuevaResp: Responsabilidad) => {
+    if (!nuevaResp.nombre) return;
+    if (esAutorDuplicado(responsabilidad_principal.nombre, nuevaResp.nombre)) return;
+    if (!responsabilidad_secundaria.some(r => esAutorDuplicado(r.nombre, nuevaResp.nombre))) {
+      responsabilidad_secundaria.push(nuevaResp);
+    }
+  };
+
+  for (const rawVal of fields['700'] || []) {
+    const nombre = getPerson(parseFieldSubfields(rawVal));
+    if (nombre) agregarSecundarioUnico({ tipo: 'AUTOR', nombre });
+  }
+  for (const rawVal of fields['710'] || []) {
+    const nombre = getCorp(parseFieldSubfields(rawVal));
+    if (nombre) agregarSecundarioUnico({ tipo: 'CORPORATIVA', nombre });
+  }
+  for (const rawVal of fields['711'] || []) {
+    const nombre = getMeeting(parseFieldSubfields(rawVal));
+    if (nombre) agregarSecundarioUnico({ tipo: 'CORPORATIVA', nombre });
+  }
+
+  return { responsabilidad_principal, responsabilidad_secundaria };
+}
+
+function parseIsoSubfieldsMulti(value: string): NormalizedSubfields {
+  const single = parseSubfields(value);
+  const out: NormalizedSubfields = {};
+  for (const [k, v] of Object.entries(single)) {
+    out[k] = [v];
+  }
+  return out;
+}
+
 export const marcService = {
   /**
-   * Parses an ArrayBuffer containing raw Aguapey .iso file data
-   * and imports the books into the dbService.
+   * Analiza un ArrayBuffer con datos de archivo .iso exportado por Aguapey
+   * e importa los registros bibliográficos y ejemplares en dbService.
    */
   importIsoFile: async (arrayBuffer: ArrayBuffer, onProgress?: (current: number, total: number) => void): Promise<ParseResult> => {
     const uint8 = new Uint8Array(arrayBuffer);
@@ -218,88 +287,28 @@ export const marcService = {
         
         // Pre-analizar 245 para GMD (Designación General del Material en el subcampo $h)
         let gmd = '';
-        if (fields['245'] && fields['245'][0]) {
+        if (fields['245']?.[0]) {
           const sub = parseSubfields(fields['245'][0]);
-          if (sub['h']) {
-            gmd = sub['h'].toLowerCase();
-          }
+          if (sub['h']) gmd = sub['h'].toLowerCase();
         }
 
-        // Pre-analizar el campo de descripción física 300 para ayudar en la clasificación del material
-        const physicalDesc = fields['300'] && fields['300'][0] ? fields['300'][0].toLowerCase() : '';
+        // Pre-analizar descripción física (campo 300) y hoja de trabajo Aguapey (campo 902)
+        const physicalDesc = fields['300']?.[0] ? fields['300'][0].toLowerCase() : '';
+        const tag902 = fields['902']?.[0] ? fields['902'][0].trim() : '';
+        const recType = recordBytes.length > 6 ? String.fromCharCode(recordBytes[6]) : '';
+        const bibLevel = recordBytes.length > 7 ? String.fromCharCode(recordBytes[7]) : '';
+        const hasSerialIndicators = Boolean(
+          fields['222']?.[0] || fields['022']?.[0] || fields['310']?.[0] || fields['362']?.[0]
+        );
 
-        // Clasificar tipos de materiales
-        let tipo_material = 'Libro';
-        const tag902 = fields['902'] && fields['902'][0] ? fields['902'][0].trim() : '';
-
-        const recType = recordBytes.length > 6 ? String.fromCharCode(recordBytes[6]).toLowerCase() : '';
-        const bibLevel = recordBytes.length > 7 ? String.fromCharCode(recordBytes[7]).toLowerCase() : '';
-
-        const tieneTituloClave = !!(fields['222'] && fields['222'][0]);
-        const tieneIssn = !!(fields['022'] && fields['022'][0]);
-        const tieneFrecuencia = !!(fields['310'] && fields['310'][0]);
-        const tieneDesignacion = !!(fields['362'] && fields['362'][0]);
-
-        // Priorizar indicadores MARC estándar y campos de series específicos
-        if (tieneTituloClave || tieneIssn || tieneFrecuencia || tieneDesignacion || bibLevel === 's' || bibLevel === 'b' || bibLevel === 'i') {
-          tipo_material = 'Publicación seriada';
-        } else if (tag902 === '1') {
-          tipo_material = 'Libro';
-        } else if (tag902 === '2') {
-          // Hoja de trabajo 2: Recursos electrónicos / CD-ROMs. 
-          // Dado que las bibliotecas pequeñas usan CD/DVDs principalmente para música/grabaciones/audiolibros,
-          // los clasificamos como "Audio" en lugar de "Libro".
-          tipo_material = 'Audio';
-        } else if (tag902 === '3') {
-          // Hoja de trabajo 3: Materiales cartográficos
-          tipo_material = 'Material cartográfico';
-        } else if (tag902 === '4') {
-          // Hoja de trabajo 4: Publicaciones seriadas (revistas, periódicos, etc.)
-          tipo_material = 'Publicación seriada';
-        } else if (tag902 === '5') {
-          // Hoja de trabajo 5: Proyectables/No proyectables, Videos, Audiovisuales y Gráficos
-          if (gmd.includes('video') || gmd.includes('película') || gmd.includes('proyec') || gmd.includes('audiovisual') ||
-              physicalDesc.includes('video') || physicalDesc.includes('película') || physicalDesc.includes('vhs') || physicalDesc.includes('dvd') || physicalDesc.includes('carrete') || physicalDesc.includes('min.')) {
-            tipo_material = 'Video';
-          } else if (gmd.includes('gráfi') || gmd.includes('foto') || gmd.includes('diapos') || gmd.includes('pintura') || gmd.includes('dibujo') || gmd.includes('estampa') || gmd.includes('lámina') ||
-                     physicalDesc.includes('fotografía') || physicalDesc.includes('diapositiva') || physicalDesc.includes('lámina') || physicalDesc.includes('transparencia') || physicalDesc.includes('estampa') || physicalDesc.includes('dibujo')) {
-            tipo_material = 'Material gráfico';
-          } else {
-            tipo_material = 'Video'; // Respaldo predeterminado para la hoja de trabajo 5
-          }
-        } else if (tag902 === '6') {
-          // Hoja de trabajo 6: Música (Grabaciones de sonido y partituras impresas)
-          if (gmd.includes('grabación') || gmd.includes('sonor') || gmd.includes('audio') || gmd.includes('disco') || gmd.includes('casete') ||
-              physicalDesc.includes('disco') || physicalDesc.includes('casete') || physicalDesc.includes('grabación') || physicalDesc.includes('sonido') || physicalDesc.includes('cinta') || physicalDesc.includes('cd')) {
-            tipo_material = 'Audio';
-          } else {
-            tipo_material = 'Partituras'; // Respaldo predeterminado para la hoja de trabajo 6 (Partituras/Música impresa)
-          }
-        } else if (tag902 === '7') {
-          tipo_material = 'Libro'; // La hoja de trabajo 7 contiene hojas de trabajo analíticas/de extensión en Aguapey
-        } else if (tag902 === '8') {
-          tipo_material = 'Objetos'; // La hoja de trabajo 8 es para Realia y objetos 3D
-        } else {
-          // RESPALDO a la clasificación estándar basada en el Leader de MARC o basada en GMD (para estándares no Aguapey)
-          const recType = recordBytes.length > 6 ? String.fromCharCode(recordBytes[6]).toLowerCase() : '';
-          const bibLevel = recordBytes.length > 7 ? String.fromCharCode(recordBytes[7]).toLowerCase() : '';
-
-          if (recType === 'e' || recType === 'f' || gmd.includes('carto') || physicalDesc.includes('mapa') || physicalDesc.includes('globo')) {
-            tipo_material = 'Material cartográfico';
-          } else if (recType === 'c' || recType === 'd' || gmd.includes('partit') || gmd.includes('música') || physicalDesc.includes('partitura')) {
-            tipo_material = 'Partituras';
-          } else if (recType === 'i' || recType === 'j' || gmd.includes('sonor') || gmd.includes('grabación') || gmd.includes('audio') || physicalDesc.includes('disco') || physicalDesc.includes('casete')) {
-            tipo_material = 'Audio';
-          } else if (recType === 'g' || gmd.includes('video') || gmd.includes('película') || gmd.includes('proyec') || physicalDesc.includes('video') || physicalDesc.includes('película') || physicalDesc.includes('dvd')) {
-            tipo_material = 'Video';
-          } else if (recType === 'k' || gmd.includes('gráfi') || gmd.includes('foto') || gmd.includes('diapos') || gmd.includes('pintura') || physicalDesc.includes('fotografía') || physicalDesc.includes('lámina')) {
-            tipo_material = 'Material gráfico';
-          } else if (recType === 'r' || gmd.includes('objet') || gmd.includes('juego') || gmd.includes('maquet') || gmd.includes('modelo') || gmd.includes('realia')) {
-            tipo_material = 'Objetos';
-          } else if (bibLevel === 's' || gmd.includes('seriad') || gmd.includes('periód') || gmd.includes('revista') || physicalDesc.includes(' v.')) {
-            tipo_material = 'Publicación seriada';
-          }
-        }
+        const tipo_material = detectMarcMaterialType({
+          recType,
+          bibLevel,
+          gmd,
+          physicalDesc,
+          hasSerialIndicators,
+          worksheet902: tag902,
+        });
 
         // Título y mención de responsabilidad (MARC 245)
         let titulo = '';
@@ -347,7 +356,7 @@ export const marcService = {
           }
         }
 
-        // Varying Form of Title (MARC 246) -> variante_titulo
+        // Forma variante del título (MARC 246) -> variante_titulo
         if (fields['246'] && fields['246'][0]) {
           const sub246 = parseSubfields(fields['246'][0]);
           const subfieldParts246 = fields['246'][0]
@@ -363,7 +372,7 @@ export const marcService = {
           }
         }
 
-        // Key Title / Título Clave (MARC 222) -> titulo_clave
+        // Título clave (MARC 222) -> titulo_clave
         let titulo_clave: string | undefined = undefined;
         if (fields['222'] && fields['222'][0]) {
           const sub222 = parseSubfields(fields['222'][0]);
@@ -399,142 +408,11 @@ export const marcService = {
           }
         }
         
-        // Analizador de Autor / Responsabilidad
-        let responsabilidad_principal: Responsabilidad = { tipo: 'AUTOR', nombre: '' };
-        const responsabilidad_secundaria: Responsabilidad[] = [];
-
-        const agregarSecundarioUnico = (nuevaResp: Responsabilidad) => {
-          if (!nuevaResp.nombre) return;
-          if (esAutorDuplicado(responsabilidad_principal.nombre, nuevaResp.nombre)) {
-            return;
-          }
-          const existe = responsabilidad_secundaria.some(r => esAutorDuplicado(r.nombre, nuevaResp.nombre));
-          if (!existe) {
-            responsabilidad_secundaria.push(nuevaResp);
-          }
-        };
-        
-        // Tag 100: Personal Author
-        if (fields['100'] && fields['100'][0]) {
-          const sub = parseSubfields(fields['100'][0]);
-          const name = cleanPunctuation(sub['a']);
-          const fuller = cleanPunctuation(sub['q']);
-          const dates = cleanAuthorDate(sub['d']);
-          const relator = cleanPunctuation(sub['e']);
-          if (name) {
-            let fullName = name;
-            if (fuller) fullName += ` ${fuller.startsWith('(') ? fuller : `(${fuller})`}`;
-            if (dates) fullName += `, ${dates}`;
-            if (relator) fullName += `, ${relator}`;
-            responsabilidad_principal = {
-              tipo: 'AUTOR',
-              nombre: fullName
-            };
-          }
-        } 
-        // Tag 110: Corporate Author
-        else if (fields['110'] && fields['110'][0]) {
-          const sub = parseSubfields(fields['110'][0]);
-          const name = cleanPunctuation(sub['a']);
-          const subUnit = cleanPunctuation(sub['b']);
-          const relator = cleanPunctuation(sub['e']);
-          if (name) {
-            let fullName = subUnit ? `${name}. ${subUnit}` : name;
-            if (relator) fullName += `, ${relator}`;
-            responsabilidad_principal = {
-              tipo: 'CORPORATIVA',
-              nombre: fullName
-            };
-          }
-        }
-        // Tag 111: Geographic or Conference
-        else if (fields['111'] && fields['111'][0]) {
-          const sub = parseSubfields(fields['111'][0]);
-          const name = cleanPunctuation(sub['a']);
-          const num = cleanPunctuation(sub['n']);
-          const date = cleanPunctuation(sub['d']);
-          const place = cleanPunctuation(sub['c']);
-          const relator = cleanPunctuation(sub['e']);
-          if (name) {
-            let fullName = name;
-            const qualifiers: string[] = [];
-            if (num) qualifiers.push(num);
-            if (date) qualifiers.push(date);
-            if (place) qualifiers.push(place);
-            if (qualifiers.length > 0) {
-              fullName += ` (${qualifiers.join(' : ')})`;
-            }
-            if (relator) fullName += `, ${relator}`;
-            responsabilidad_principal = {
-              tipo: 'CORPORATIVA',
-              nombre: fullName
-            };
-          }
-        }
-        
-        // Tag 700: Secondary Personal Authors
-        if (fields['700']) {
-          for (const rawVal of fields['700']) {
-            const sub = parseSubfields(rawVal);
-            const name = cleanPunctuation(sub['a']);
-            const fuller = cleanPunctuation(sub['q']);
-            const dates = cleanAuthorDate(sub['d']);
-            const relator = cleanPunctuation(sub['e']);
-            if (name) {
-              let fullName = name;
-              if (fuller) fullName += ` ${fuller.startsWith('(') ? fuller : `(${fuller})`}`;
-              if (dates) fullName += `, ${dates}`;
-              if (relator) fullName += `, ${relator}`;
-              agregarSecundarioUnico({
-                tipo: 'AUTOR',
-                nombre: fullName
-              });
-            }
-          }
-        }
-        // Tag 710: Secondary Corporate
-        if (fields['710']) {
-          for (const rawVal of fields['710']) {
-            const sub = parseSubfields(rawVal);
-            const name = cleanPunctuation(sub['a']);
-            const subUnit = cleanPunctuation(sub['b']);
-            const relator = cleanPunctuation(sub['e']);
-            if (name) {
-              let fullName = subUnit ? `${name}. ${subUnit}` : name;
-              if (relator) fullName += `, ${relator}`;
-              agregarSecundarioUnico({
-                tipo: 'CORPORATIVA',
-                nombre: fullName
-              });
-            }
-          }
-        }
-        // Tag 711: Secondary Geographic or Conference
-        if (fields['711']) {
-          for (const rawVal of fields['711']) {
-            const sub = parseSubfields(rawVal);
-            const name = cleanPunctuation(sub['a']);
-            const num = cleanPunctuation(sub['n']);
-            const date = cleanPunctuation(sub['d']);
-            const place = cleanPunctuation(sub['c']);
-            const relator = cleanPunctuation(sub['e']);
-            if (name) {
-              let fullName = name;
-              const qualifiers: string[] = [];
-              if (num) qualifiers.push(num);
-              if (date) qualifiers.push(date);
-              if (place) qualifiers.push(place);
-              if (qualifiers.length > 0) {
-                fullName += ` (${qualifiers.join(' : ')})`;
-              }
-              if (relator) fullName += `, ${relator}`;
-              agregarSecundarioUnico({
-                tipo: 'CORPORATIVA',
-                nombre: fullName
-              });
-            }
-          }
-        }
+        // Responsabilidades principal (100/110/111) y secundarias (700/710/711)
+        const { responsabilidad_principal, responsabilidad_secundaria } = extractMarcResponsibilities(
+          fields,
+          parseIsoSubfieldsMulti
+        );
         
         // Información de publicación (MARC 260 o 264)
         let lugar_publicacion: string | undefined = undefined;
@@ -549,12 +427,12 @@ export const marcService = {
           // Extraer números para la representación del año
           const rawAnio = cleanPunctuation(sub['c']);
           if (rawAnio) {
-            const cleanYear = rawAnio.replace(/[^0-9\-]/g, ''); // Keep numbers and hyphens
+            const cleanYear = rawAnio.replace(/[^0-9\-]/g, ''); // Conservar dígitos y guiones
             anio = cleanYear || rawAnio;
           }
         }
         
-        // Physical dimensions (300)
+        // Descripción física (300)
         let paginas: string | undefined = undefined;
         let ilustraciones: string | undefined = undefined;
         let dimensiones: string | undefined = undefined;
@@ -568,7 +446,7 @@ export const marcService = {
           material_complementario = cleanPunctuation(sub['e']);
         }
         
-        // Edition (250)
+        // Edición (250)
         let edicion: string | undefined = undefined;
         if (fields['250'] && fields['250'][0]) {
           const sub = parseSubfields(fields['250'][0]);
@@ -647,7 +525,7 @@ export const marcService = {
           coordenadas = cleanPunctuation(sub['c']);
         }
 
-        // Parse support/GMD
+        // Analizar soporte / GMD
         let soporte_fisico: string | undefined = undefined;
         if (gmd) {
           soporte_fisico = gmd.replace(/[\[\]]/g, '').trim();
@@ -1007,12 +885,7 @@ export const marcService = {
     }
 
     const normalizar = (str?: string) =>
-      (str || '')
-        .toLowerCase()
-        .normalize('NFD')
-        .replace(/[\u0300-\u036f]/g, '')
-        .replace(/\s+/g, ' ')
-        .trim();
+      normalizarTexto(str || '').replace(/\s+/g, ' ').trim();
 
     const normalizarInv = (inv?: string) => {
       const limpio = (inv || '').trim();
@@ -1219,8 +1092,8 @@ export const marcService = {
   },
 
   /**
-   * Parses an ArrayBuffer containing raw Koha .mrc file data (standard MARC21)
-   * and imports the books into the dbService using UTF-8 decoding.
+   * Analiza un ArrayBuffer con datos de archivo .mrc de Koha (MARC21 estándar)
+   * e importa los registros en dbService decodificando en UTF-8.
    */
   importMrcFile: async (
     arrayBuffer: ArrayBuffer, 
@@ -1331,45 +1204,28 @@ export const marcService = {
           fields[entry.tag].push(value);
         }
         
-        // Analizar subcampo $h del campo 245
+        // Analizar subcampo $h del campo 245 (GMD)
         let gmd = '';
-        if (fields['245'] && fields['245'][0]) {
+        if (fields['245']?.[0]) {
           const sub = parseMrcSubfields(fields['245'][0]);
-          if (sub['h'] && sub['h'][0]) {
-            gmd = sub['h'][0].toLowerCase();
-          }
+          if (sub['h']?.[0]) gmd = sub['h'][0].toLowerCase();
         }
 
-        // Analizar descripción física (campo 300)
-        const physicalDesc = fields['300'] && fields['300'][0] ? fields['300'][0].toLowerCase() : '';
+        // Analizar descripción física (campo 300) y clasificar tipo de material
+        const physicalDesc = fields['300']?.[0] ? fields['300'][0].toLowerCase() : '';
+        const recType = recordBytes.length > 6 ? String.fromCharCode(recordBytes[6]) : '';
+        const bibLevel = recordBytes.length > 7 ? String.fromCharCode(recordBytes[7]) : '';
+        const hasSerialIndicators = Boolean(
+          fields['222']?.[0] || fields['022']?.[0] || fields['310']?.[0] || fields['362']?.[0]
+        );
 
-        // Clasificar tipos de material
-        let tipo_material = 'Libro';
-        const recType = recordBytes.length > 6 ? String.fromCharCode(recordBytes[6]).toLowerCase() : '';
-        const bibLevel = recordBytes.length > 7 ? String.fromCharCode(recordBytes[7]).toLowerCase() : '';
-
-        const tieneTituloClave = !!(fields['222'] && fields['222'][0]);
-        const tieneIssn = !!(fields['022'] && fields['022'][0]);
-        const tieneFrecuencia = !!(fields['310'] && fields['310'][0]);
-        const tieneDesignacion = !!(fields['362'] && fields['362'][0]);
-
-        if (tieneTituloClave || tieneIssn || tieneFrecuencia || tieneDesignacion || bibLevel === 's' || bibLevel === 'b' || bibLevel === 'i') {
-          tipo_material = 'Publicación seriada';
-        } else if (recType === 'e' || recType === 'f' || gmd.includes('carto') || physicalDesc.includes('mapa') || physicalDesc.includes('globo')) {
-          tipo_material = 'Material cartográfico';
-        } else if (recType === 'c' || recType === 'd' || gmd.includes('partit') || gmd.includes('música') || physicalDesc.includes('partitura')) {
-          tipo_material = 'Partituras';
-        } else if (recType === 'i' || recType === 'j' || gmd.includes('sonor') || gmd.includes('grabación') || gmd.includes('audio') || physicalDesc.includes('disco') || physicalDesc.includes('casete')) {
-          tipo_material = 'Audio';
-        } else if (recType === 'g' || gmd.includes('video') || gmd.includes('película') || gmd.includes('proyec') || physicalDesc.includes('video') || physicalDesc.includes('película') || physicalDesc.includes('dvd')) {
-          tipo_material = 'Video';
-        } else if (recType === 'k' || gmd.includes('gráfi') || gmd.includes('foto') || gmd.includes('diapos') || gmd.includes('pintura') || physicalDesc.includes('fotografía') || physicalDesc.includes('lámina')) {
-          tipo_material = 'Material gráfico';
-        } else if (recType === 'r' || gmd.includes('objet') || gmd.includes('juego') || gmd.includes('maquet') || gmd.includes('modelo') || gmd.includes('realia')) {
-          tipo_material = 'Objetos';
-        } else if (recType === 't') {
-          tipo_material = 'Manuscrito';
-        }
+        const tipo_material = detectMarcMaterialType({
+          recType,
+          bibLevel,
+          gmd,
+          physicalDesc,
+          hasSerialIndicators,
+        });
 
         // Título y mención de responsabilidad (MARC 245)
         let titulo = '';
@@ -1439,147 +1295,17 @@ export const marcService = {
           }
         }
         
-        // Analizador de responsabilidad / autor
-        let responsabilidad_principal: Responsabilidad = { tipo: 'AUTOR', nombre: 'Sin autor' };
-        const responsabilidad_secundaria: Responsabilidad[] = [];
-
-        const agregarSecundarioUnico = (nuevaResp: Responsabilidad) => {
-          if (!nuevaResp.nombre) return;
-          if (esAutorDuplicado(responsabilidad_principal.nombre, nuevaResp.nombre)) {
-            return;
-          }
-          const existe = responsabilidad_secundaria.some(r => esAutorDuplicado(r.nombre, nuevaResp.nombre));
-          if (!existe) {
-            responsabilidad_secundaria.push(nuevaResp);
-          }
-        };
+        // Responsabilidades principal (100/110/111) y secundarias (700/710/711)
+        const { responsabilidad_principal, responsabilidad_secundaria } = extractMarcResponsibilities(
+          fields,
+          parseMrcSubfields,
+          'Sin autor'
+        );
         
-        // Tag 100: Personal Author
-        if (fields['100'] && fields['100'][0]) {
-          const sub = parseMrcSubfields(fields['100'][0]);
-          const name = cleanPunctuation(sub['a']?.[0]);
-          const fuller = cleanPunctuation(sub['q']?.[0]);
-          const dates = cleanAuthorDate(sub['d']?.[0]);
-          const relator = cleanPunctuation(sub['e']?.[0]);
-          if (name) {
-            let fullName = name;
-            if (fuller) fullName += ` ${fuller.startsWith('(') ? fuller : `(${fuller})`}`;
-            if (dates) fullName += `, ${dates}`;
-            if (relator) fullName += `, ${relator}`;
-            responsabilidad_principal = {
-              tipo: 'AUTOR',
-              nombre: fullName
-            };
-          }
-        } 
-        // Tag 110: Corporate Author
-        else if (fields['110'] && fields['110'][0]) {
-          const sub = parseMrcSubfields(fields['110'][0]);
-          const name = cleanPunctuation(sub['a']?.[0]);
-          const subUnit = cleanPunctuation(sub['b']?.[0]);
-          const relator = cleanPunctuation(sub['e']?.[0]);
-          if (name) {
-            let fullName = subUnit ? `${name}. ${subUnit}` : name;
-            if (relator) fullName += `, ${relator}`;
-            responsabilidad_principal = {
-              tipo: 'CORPORATIVA',
-              nombre: fullName
-            };
-          }
-        }
-        // Tag 111: Geographic or Conference
-        else if (fields['111'] && fields['111'][0]) {
-          const sub = parseMrcSubfields(fields['111'][0]);
-          const name = cleanPunctuation(sub['a']?.[0]);
-          const num = cleanPunctuation(sub['n']?.[0]);
-          const date = cleanPunctuation(sub['d']?.[0]);
-          const place = cleanPunctuation(sub['c']?.[0]);
-          const relator = cleanPunctuation(sub['e']?.[0]);
-          if (name) {
-            let fullName = name;
-            const qualifiers: string[] = [];
-            if (num) qualifiers.push(num);
-            if (date) qualifiers.push(date);
-            if (place) qualifiers.push(place);
-            if (qualifiers.length > 0) {
-              fullName += ` (${qualifiers.join(' : ')})`;
-            }
-            if (relator) fullName += `, ${relator}`;
-            responsabilidad_principal = {
-              tipo: 'CORPORATIVA',
-              nombre: fullName
-            };
-          }
-        }
-        
-        // Tag 700: Secondary Personal Authors
-        if (fields['700']) {
-          for (const rawVal of fields['700']) {
-            const sub = parseMrcSubfields(rawVal);
-            const name = cleanPunctuation(sub['a']?.[0]);
-            const fuller = cleanPunctuation(sub['q']?.[0]);
-            const dates = cleanAuthorDate(sub['d']?.[0]);
-            const relator = cleanPunctuation(sub['e']?.[0]);
-            if (name) {
-              let fullName = name;
-              if (fuller) fullName += ` ${fuller.startsWith('(') ? fuller : `(${fuller})`}`;
-              if (dates) fullName += `, ${dates}`;
-              if (relator) fullName += `, ${relator}`;
-              agregarSecundarioUnico({
-                tipo: 'AUTOR',
-                nombre: fullName
-              });
-            }
-          }
-        }
-        // Tag 710: Secondary Corporate
-        if (fields['710']) {
-          for (const rawVal of fields['710']) {
-            const sub = parseMrcSubfields(rawVal);
-            const name = cleanPunctuation(sub['a']?.[0]);
-            const subUnit = cleanPunctuation(sub['b']?.[0]);
-            const relator = cleanPunctuation(sub['e']?.[0]);
-            if (name) {
-              let fullName = subUnit ? `${name}. ${subUnit}` : name;
-              if (relator) fullName += `, ${relator}`;
-              agregarSecundarioUnico({
-                tipo: 'CORPORATIVA',
-                nombre: fullName
-              });
-            }
-          }
-        }
-        // Tag 711: Secondary Geographic or Conference
-        if (fields['711']) {
-          for (const rawVal of fields['711']) {
-            const sub = parseMrcSubfields(rawVal);
-            const name = cleanPunctuation(sub['a']?.[0]);
-            const num = cleanPunctuation(sub['n']?.[0]);
-            const date = cleanPunctuation(sub['d']?.[0]);
-            const place = cleanPunctuation(sub['c']?.[0]);
-            const relator = cleanPunctuation(sub['e']?.[0]);
-            if (name) {
-              let fullName = name;
-              const qualifiers: string[] = [];
-              if (num) qualifiers.push(num);
-              if (date) qualifiers.push(date);
-              if (place) qualifiers.push(place);
-              if (qualifiers.length > 0) {
-                fullName += ` (${qualifiers.join(' : ')})`;
-              }
-              if (relator) fullName += `, ${relator}`;
-              agregarSecundarioUnico({
-                tipo: 'CORPORATIVA',
-                nombre: fullName
-              });
-            }
-          }
-        }
-        
-        // Publication info (MARC 260 or 264)
-        let lugar_publicacion: string[] = [];
-        let editor: string[] = [];
-        let fecha: string[] = [];
+        // Información de publicación (MARC 260 o 264)
+        const lugar_publicacion: string[] = [];
+        const editor: string[] = [];
+        const fecha: string[] = [];
         
         const pubField = (fields['260'] && fields['260'][0]) || (fields['264'] && fields['264'][0]);
         if (pubField) {
@@ -1596,7 +1322,7 @@ export const marcService = {
           }
         }
         
-        // Physical dimensions (300)
+        // Descripción física (300)
         let paginas: string | undefined = undefined;
         let otros_detalles_fisicos: string | undefined = undefined;
         let dimensiones: string | undefined = undefined;
@@ -1610,14 +1336,14 @@ export const marcService = {
           material_complementario = cleanPunctuation(sub['e']?.[0]);
         }
         
-        // Edition (250)
+        // Edición (250)
         let edicion: string | undefined = undefined;
         if (fields['250'] && fields['250'][0]) {
           const sub = parseMrcSubfields(fields['250'][0]);
           edicion = cleanPunctuation(sub['a']?.[0]);
         }
         
-        // Series / Collection (490 or 440)
+        // Serie / Colección (490 o 440)
         const coleccionesList: string[] = [];
         const seriesFields = [...(fields['490'] || []), ...(fields['440'] || [])];
         for (const sf of seriesFields) {
@@ -1689,7 +1415,7 @@ export const marcService = {
           coordenadas = cleanPunctuation(sub['c']?.[0]);
         }
 
-        // Parse support/GMD
+        // Analizar soporte / GMD
         let soporte_fisico: string | undefined = undefined;
         if (gmd) {
           soporte_fisico = gmd.replace(/[\[\]]/g, '').trim();

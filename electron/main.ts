@@ -2,6 +2,7 @@ import { app, BrowserWindow, ipcMain, dialog, Menu, shell } from 'electron';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import fs from 'fs';
+import { testZ3950Connection, searchZ3950 } from './z3950Client';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -68,7 +69,7 @@ function createWindow() {
 }
 
 app.whenReady().then(() => {
-  // Desactiva el menú global de la aplicación (incluyendo macOS si se prefiere una interfaz limpia)
+  // Desactiva el menú global de la aplicación
   Menu.setApplicationMenu(null);
 
   createWindow();
@@ -84,8 +85,37 @@ app.whenReady().then(() => {
     return filePaths[0];
   });
 
+const IMAGE_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif', '.svg']);
+
+async function findImageAsDataUrl(folderPath: string, candidates: string[]): Promise<string | null> {
+  if (!folderPath || candidates.length === 0) return null;
+  const normalizedFolder = path.normalize(folderPath.trim());
+  if (!fs.existsSync(normalizedFolder)) return null;
+
+  const uniqueCandidates = Array.from(new Set(candidates.map(c => c.trim()).filter(Boolean)));
+  const files = await fs.promises.readdir(normalizedFolder);
+
+  for (const candidate of uniqueCandidates) {
+    const candidateLower = candidate.toLowerCase();
+    for (const file of files) {
+      const fileExt = path.extname(file).toLowerCase();
+      if (!IMAGE_EXTENSIONS.has(fileExt)) continue;
+
+      const fileNameWithoutExt = path.basename(file, path.extname(file)).toLowerCase().trim();
+      if (fileNameWithoutExt === candidateLower) {
+        const fullPath = path.join(normalizedFolder, file);
+        const data = await fs.promises.readFile(fullPath);
+        const extName = fileExt.substring(1);
+        const mime = extName === 'jpg' ? 'jpeg' : extName;
+        return `data:image/${mime};base64,${data.toString('base64')}`;
+      }
+    }
+  }
+  return null;
+}
+
   // Abrir enlaces externos en el navegador predeterminado del sistema operativo
-  ipcMain.handle('open-external-url', async (event, url: string) => {
+  ipcMain.handle('open-external-url', async (_event, url: string) => {
     try {
       if (url && (url.startsWith('http:') || url.startsWith('https:') || url.startsWith('mailto:') || url.startsWith('tel:'))) {
         await shell.openExternal(url);
@@ -98,101 +128,47 @@ app.whenReady().then(() => {
     }
   });
 
-  // Lector de fotos
-  ipcMain.handle('get-user-photo', async (event, folderPath, dni) => {
+  // Lector de fotos de usuarios desde directorio local
+  ipcMain.handle('get-user-photo', async (_event, folderPath: string, dni: string) => {
     try {
       if (!folderPath || !dni) return null;
-      const normalizedFolder = path.normalize(folderPath.trim());
-      if (!fs.existsSync(normalizedFolder)) return null;
-
       const rawDni = String(dni).trim();
-      const cleanDni = rawDni.replace(/[^a-zA-Z0-9]/g, ''); // solo caracteres alfanuméricos (sin puntos, guiones ni espacios)
+      const cleanDni = rawDni.replace(/[^a-zA-Z0-9]/g, ''); // Solo caracteres alfanuméricos
       const noSpacesDni = rawDni.replace(/\s+/g, '');
-
-      const candidates = Array.from(new Set([rawDni, cleanDni, noSpacesDni])).filter(Boolean);
-      const files = await fs.promises.readdir(normalizedFolder);
-      const extensions = ['.jpg', '.jpeg', '.png', '.webp', '.gif', '.svg'];
-
-      for (const candidate of candidates) {
-        const candidateLower = candidate.toLowerCase();
-        for (const file of files) {
-          const fileExt = path.extname(file).toLowerCase();
-          if (extensions.includes(fileExt)) {
-            const fileNameWithoutExt = path.basename(file, path.extname(file)).toLowerCase().trim();
-            if (fileNameWithoutExt === candidateLower) {
-              const fullPath = path.join(normalizedFolder, file);
-              const data = await fs.promises.readFile(fullPath);
-              const extName = fileExt.substring(1);
-              const mime = extName === 'jpg' ? 'jpeg' : extName;
-              return `data:image/${mime};base64,${data.toString('base64')}`;
-            }
-          }
-        }
-      }
+      return await findImageAsDataUrl(folderPath, [rawDni, cleanDni, noSpacesDni]);
     } catch (error) {
       console.error('Error al leer foto del usuario desde el directorio local:', error);
+      return null;
     }
-    return null;
   });
 
-  // Lector de imágenes de registro
-  ipcMain.handle('get-registro-imagen', async (event, folderPath, params: { inventarios?: string[] }) => {
+  // Lector de imágenes de registro desde directorio local (por número de inventario)
+  ipcMain.handle('get-registro-imagen', async (_event, folderPath: string, params: { inventarios?: string[] }) => {
     try {
       if (!folderPath || !params) return null;
-      const normalizedFolder = path.normalize(folderPath.trim());
-      if (!fs.existsSync(normalizedFolder)) return null;
-
-      const { inventarios = [] } = params;
       const candidates: string[] = [];
 
-      // Candidatos por números de inventario
-      for (const inv of inventarios) {
-        if (inv && inv.trim()) {
-          const rawInv = inv.trim();
-          candidates.push(rawInv);
-          
-          // También probar con el número de inventario limpio (por ejemplo, sin caracteres no alfanuméricos)
-          const cleaned = rawInv.replace(/[^a-zA-Z0-9]/g, '');
-          if (cleaned && cleaned !== rawInv) {
-            candidates.push(cleaned);
-          }
-          
-          // Probar sin ceros a la izquierda (por ejemplo, "0001" -> "1")
-          const withoutLeadingZeros = rawInv.replace(/^0+/, '');
-          if (withoutLeadingZeros && withoutLeadingZeros !== rawInv) {
-            candidates.push(withoutLeadingZeros);
-          }
-        }
+      for (const inv of params.inventarios || []) {
+        const rawInv = inv?.trim();
+        if (!rawInv) continue;
+        candidates.push(rawInv);
+
+        const cleaned = rawInv.replace(/[^a-zA-Z0-9]/g, '');
+        if (cleaned && cleaned !== rawInv) candidates.push(cleaned);
+
+        const withoutLeadingZeros = rawInv.replace(/^0+/, '');
+        if (withoutLeadingZeros && withoutLeadingZeros !== rawInv) candidates.push(withoutLeadingZeros);
       }
 
-      const uniqueCandidates = Array.from(new Set(candidates)).filter(Boolean);
-      const files = await fs.promises.readdir(normalizedFolder);
-      const extensions = ['.jpg', '.jpeg', '.png', '.webp', '.gif', '.svg'];
-
-      for (const candidate of uniqueCandidates) {
-        const candidateLower = candidate.toLowerCase();
-        for (const file of files) {
-          const fileExt = path.extname(file).toLowerCase();
-          if (extensions.includes(fileExt)) {
-            const fileNameWithoutExt = path.basename(file, path.extname(file)).toLowerCase().trim();
-            if (fileNameWithoutExt === candidateLower) {
-              const fullPath = path.join(normalizedFolder, file);
-              const data = await fs.promises.readFile(fullPath);
-              const extName = fileExt.substring(1);
-              const mime = extName === 'jpg' ? 'jpeg' : extName;
-              return `data:image/${mime};base64,${data.toString('base64')}`;
-            }
-          }
-        }
-      }
+      return await findImageAsDataUrl(folderPath, candidates);
     } catch (error) {
       console.error('Error al leer imagen del registro desde el directorio local:', error);
+      return null;
     }
-    return null;
   });
 
   // Guardar archivo de backup automático
-  ipcMain.handle('save-backup-file', async (event, params: { folderPath: string; filename: string; content: string }) => {
+  ipcMain.handle('save-backup-file', async (_event, params: { folderPath: string; filename: string; content: string }) => {
     try {
       if (!params || !params.folderPath || !params.filename) {
         return { success: false, error: 'Parámetros inválidos' };
@@ -208,6 +184,15 @@ app.whenReady().then(() => {
       console.error('Error al guardar archivo de respaldo automático:', error);
       return { success: false, error: error.message || 'Error desconocido' };
     }
+  });
+
+  // Protocolo Z39.50: probar conexión y consultar servidores bibliográficos
+  ipcMain.handle('z3950-test-connection', async (_event, server) => {
+    return await testZ3950Connection(server);
+  });
+
+  ipcMain.handle('z3950-search', async (_event, params) => {
+    return await searchZ3950(params);
   });
 
   app.on('activate', () => {

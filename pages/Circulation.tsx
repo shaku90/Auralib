@@ -1,5 +1,5 @@
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { dbService } from '../services/dbService';
 import { Usuario, Recurso, Prestamo, EstadoRecurso, EstadoPrestamo } from '../types';
 import { UserAvatar } from '../components/UserAvatar';
@@ -26,6 +26,9 @@ const Circulation: React.FC<CirculationProps> = ({ initialTab = 'prestamo' }) =>
   // Nuevo estado para búsqueda de usuarios
   const [userSearchTerm, setUserSearchTerm] = useState('');
   const [userSuggestions, setUserSuggestions] = useState<Usuario[]>([]);
+  const [highlightedUserIndex, setHighlightedUserIndex] = useState<number>(-1);
+  const userSearchInputRef = useRef<HTMLInputElement | null>(null);
+  const suggestionRefs = useRef<(HTMLButtonElement | null)[]>([]);
   
   const [currentUser, setCurrentUser] = useState<Usuario | null>(null);
   const [currentLoans, setCurrentLoans] = useState<Prestamo[]>([]);
@@ -196,10 +199,17 @@ const Circulation: React.FC<CirculationProps> = ({ initialTab = 'prestamo' }) =>
     }
   };
 
+  useEffect(() => {
+    if (highlightedUserIndex >= 0) {
+      suggestionRefs.current[highlightedUserIndex]?.scrollIntoView({ block: 'nearest' });
+    }
+  }, [highlightedUserIndex]);
+
   const resetLoan = () => {
     setStep(0);
     setUserSearchTerm('');
     setUserSuggestions([]);
+    setHighlightedUserIndex(-1);
     setCurrentUser(null);
     setCurrentBook(null);
     setCurrentCopyIndex(-1);
@@ -213,12 +223,56 @@ const Circulation: React.FC<CirculationProps> = ({ initialTab = 'prestamo' }) =>
   const handleUserSearchChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
       const term = e.target.value;
       setUserSearchTerm(term);
+      setHighlightedUserIndex(-1);
       
       if(term.length > 0) {
           const results = await dbService.buscarUsuarios(term);
           setUserSuggestions(results);
       } else {
           setUserSuggestions([]);
+      }
+  };
+
+  const handleUserSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+      if (userSuggestions.length === 0) return;
+
+      if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          setHighlightedUserIndex(prev => (prev + 1) % userSuggestions.length);
+      } else if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          setHighlightedUserIndex(prev => (prev <= 0 ? userSuggestions.length - 1 : prev - 1));
+      } else if (e.key === 'Enter' && highlightedUserIndex >= 0 && userSuggestions[highlightedUserIndex]) {
+          e.preventDefault();
+          handleSelectUser(userSuggestions[highlightedUserIndex]);
+      } else if (e.key === 'Escape') {
+          e.preventDefault();
+          setUserSuggestions([]);
+          setHighlightedUserIndex(-1);
+      }
+  };
+
+  const handleSuggestionKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>, idx: number) => {
+      if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          const nextIdx = (idx + 1) % userSuggestions.length;
+          setHighlightedUserIndex(nextIdx);
+          suggestionRefs.current[nextIdx]?.focus();
+      } else if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          if (idx === 0) {
+              setHighlightedUserIndex(-1);
+              userSearchInputRef.current?.focus();
+          } else {
+              const prevIdx = idx - 1;
+              setHighlightedUserIndex(prevIdx);
+              suggestionRefs.current[prevIdx]?.focus();
+          }
+      } else if (e.key === 'Escape') {
+          e.preventDefault();
+          setUserSuggestions([]);
+          setHighlightedUserIndex(-1);
+          userSearchInputRef.current?.focus();
       }
   };
 
@@ -233,6 +287,7 @@ const Circulation: React.FC<CirculationProps> = ({ initialTab = 'prestamo' }) =>
       setCurrentLoans(loans);
       setStep(1);
       setUserSuggestions([]);
+      setHighlightedUserIndex(-1);
   };
 
   const handleSearchBook = async (e: React.FormEvent) => {
@@ -502,36 +557,54 @@ const Circulation: React.FC<CirculationProps> = ({ initialTab = 'prestamo' }) =>
                           <h3 className="text-lg font-semibold mb-4 text-blue-800">Identificar usuario</h3>
                           <div className="relative">
                               <input
+                                ref={userSearchInputRef}
                                 type="text"
                                 className="w-full border border-gray-300 p-3 rounded-lg text-lg focus:outline-none focus:ring-2 focus:ring-blue-500 text-gray-900"
                                 placeholder="Buscar por apellido, nombre o DNI..."
                                 value={userSearchTerm}
                                 onChange={handleUserSearchChange}
+                                onKeyDown={handleUserSearchKeyDown}
                                 autoFocus
                               />
                           {/* Sugerencias en Tiempo Real */}
                           {userSuggestions.length > 0 && (
                               <div className="absolute top-full left-0 right-0 bg-white shadow-xl rounded-b border border-gray-200 z-10 max-h-60 overflow-y-auto">
-                                  {userSuggestions.map(u => (
-                                      <div 
-                                        key={u.id}
-                                        onClick={() => handleSelectUser(u)}
-                                        className={`p-3 border-b border-gray-200 last:border-0 cursor-pointer flex justify-between items-center hover:bg-blue-50 transition ${!u.activo ? 'bg-gray-50 text-gray-400' : 'text-gray-800'}`}
-                                      >
-                                          <div className="flex items-center gap-3">
-                                              <UserAvatar dni={u.dni} nombre={u.nombre} apellido={u.apellido} className="w-9 h-9 flex-shrink-0" fallbackSize="text-xs" />
-                                              <div>
-                                                  <span className="font-bold block">{u.apellido}, {u.nombre}</span>
-                                                  <span className="text-sm text-gray-500">DNI: {u.dni}</span>
+                                  {userSuggestions.map((u, idx) => {
+                                      const isHighlighted = highlightedUserIndex === idx;
+                                      return (
+                                          <button
+                                            key={u.id}
+                                            ref={el => { suggestionRefs.current[idx] = el; }}
+                                            type="button"
+                                            onClick={() => handleSelectUser(u)}
+                                            onFocus={() => setHighlightedUserIndex(idx)}
+                                            onMouseEnter={() => setHighlightedUserIndex(idx)}
+                                            onKeyDown={(e) => handleSuggestionKeyDown(e, idx)}
+                                            className={`w-full text-left p-3 border-b border-gray-200 last:border-0 cursor-pointer flex justify-between items-center transition focus:outline-none ${
+                                              isHighlighted
+                                                ? !u.activo
+                                                  ? 'bg-red-50/70 text-gray-500 ring-2 ring-inset ring-red-300'
+                                                  : 'bg-blue-50 text-gray-900 ring-2 ring-inset ring-blue-400'
+                                                : !u.activo
+                                                  ? 'bg-gray-50 text-gray-400 hover:bg-gray-100'
+                                                  : 'text-gray-800 hover:bg-blue-50'
+                                            }`}
+                                          >
+                                              <div className="flex items-center gap-3">
+                                                  <UserAvatar dni={u.dni} nombre={u.nombre} apellido={u.apellido} className="w-9 h-9 flex-shrink-0" fallbackSize="text-xs" />
+                                                  <div>
+                                                      <span className="font-bold block">{u.apellido}, {u.nombre}</span>
+                                                      <span className="text-sm text-gray-500">DNI: {u.dni}</span>
+                                                  </div>
                                               </div>
-                                          </div>
-                                          <div className="text-right">
-                                              <span className={`text-xs px-2 py-1 rounded ${u.activo ? 'bg-blue-100 text-blue-800' : 'bg-red-100 text-red-800'}`}>
-                                                  {u.rol} {u.activo ? '' : '(BAJA)'}
-                                              </span>
-                                          </div>
-                                      </div>
-                                  ))}
+                                              <div className="text-right">
+                                                  <span className={`text-xs px-2 py-1 rounded ${u.activo ? 'bg-blue-100 text-blue-800' : 'bg-red-100 text-red-800'}`}>
+                                                      {u.rol} {u.activo ? '' : '(BAJA)'}
+                                                  </span>
+                                              </div>
+                                          </button>
+                                      );
+                                  })}
                               </div>
                           )}
                           {userSearchTerm.length > 0 && userSuggestions.length === 0 && (
