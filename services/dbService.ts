@@ -166,10 +166,7 @@ const ordenarCamposRecurso = (recurso: Recurso): Recurso => {
 };
 
 const saveList = (key: string, data: any[]) => {
-  const normalizedData = key === STORAGE_KEYS.RECURSOS
-    ? data.map((item: Recurso) => ordenarCamposRecurso(item))
-    : data;
-  localStorage.setItem(key, JSON.stringify(normalizedData));
+  localStorage.setItem(key, JSON.stringify(data));
 };
 
 // Helpers para tipos de autoridades ('AUTOR', 'CORPORATIVA', 'GEOGRAFICA')
@@ -188,51 +185,79 @@ const saveAuthorityTypesMap = (map: Record<string, TipoResponsabilidad>) => {
   localStorage.setItem(STORAGE_KEYS.AUTORIDADES_TIPOS, JSON.stringify(map));
 };
 
-// Actualización automática de autoridades y términos de indización al guardar recursos
-const registrarAutoresYTemas = async (recurso: Partial<Recurso>) => {
-  // 1. Temas de indización
-  if (recurso.temas && recurso.temas.length > 0) {
-    const indicesActuales = getList<string>(STORAGE_KEYS.INDICES);
-    const setIndices = new Set([...indicesActuales, ...recurso.temas.map(t => t.toUpperCase().trim())]);
+// Actualización en lote de autoridades y términos de indización al guardar uno o varios recursos
+const registrarAutoresYTemas = async (recursos: Partial<Recurso>[]) => {
+  if (recursos.length === 0) return;
+
+  // 1. Temas de indización (solo reescribir si hay términos nuevos)
+  const indicesActuales = getList<string>(STORAGE_KEYS.INDICES);
+  const setIndices = new Set(indicesActuales);
+  let indicesCambiaron = false;
+
+  for (const recurso of recursos) {
+    if (!recurso.temas) continue;
+    for (const tema of recurso.temas) {
+      const normalized = tema.toUpperCase().trim();
+      if (normalized && !setIndices.has(normalized)) {
+        setIndices.add(normalized);
+        indicesCambiaron = true;
+      }
+    }
+  }
+
+  if (indicesCambiaron) {
     saveList(STORAGE_KEYS.INDICES, Array.from(setIndices).sort(esCollator.compare));
   }
 
-  // 2. Autoridades de autores y sus tipos
+  // 2. Autoridades de autores y sus tipos (solo reescribir si hay cambios)
   const autores: { nombre: string; tipo: TipoResponsabilidad }[] = [];
-  if (recurso.responsabilidad_principal?.nombre) {
-    autores.push({
-      nombre: recurso.responsabilidad_principal.nombre.trim(),
-      tipo: recurso.responsabilidad_principal.tipo || 'AUTOR'
-    });
-  }
-  if (recurso.responsabilidad_secundaria) {
-    recurso.responsabilidad_secundaria.forEach(sec => {
-      if (sec.nombre) {
-        autores.push({
-          nombre: sec.nombre.trim(),
-          tipo: sec.tipo || 'AUTOR'
-        });
+  for (const recurso of recursos) {
+    if (recurso.responsabilidad_principal?.nombre) {
+      autores.push({
+        nombre: recurso.responsabilidad_principal.nombre.trim(),
+        tipo: recurso.responsabilidad_principal.tipo || 'AUTOR'
+      });
+    }
+    if (recurso.responsabilidad_secundaria) {
+      for (const sec of recurso.responsabilidad_secundaria) {
+        if (sec.nombre) {
+          autores.push({
+            nombre: sec.nombre.trim(),
+            tipo: sec.tipo || 'AUTOR'
+          });
+        }
       }
-    });
+    }
   }
+
   if (autores.length > 0) {
     const autoresActuales = await dbService.listarAutoridades();
     const lowerActuales = new Set(autoresActuales.map(a => a.toLowerCase().trim()));
     const nuevosAutores = [...autoresActuales];
     const typesMap = getAuthorityTypesMap();
+    let autoridadesCambiaron = false;
+    let tiposCambiaron = false;
 
-    autores.forEach(a => {
-      if (a.nombre) {
-        const norm = a.nombre.toLowerCase().trim();
-        if (!lowerActuales.has(norm)) {
-          nuevosAutores.push(a.nombre);
-          lowerActuales.add(norm);
-        }
-        typesMap[norm] = a.tipo;
+    for (const a of autores) {
+      if (!a.nombre) continue;
+      const norm = a.nombre.toLowerCase().trim();
+      if (!lowerActuales.has(norm)) {
+        nuevosAutores.push(a.nombre);
+        lowerActuales.add(norm);
+        autoridadesCambiaron = true;
       }
-    });
-    saveList(STORAGE_KEYS.AUTORIDADES, nuevosAutores.sort(esCollator.compare));
-    saveAuthorityTypesMap(typesMap);
+      if (typesMap[norm] !== a.tipo) {
+        typesMap[norm] = a.tipo;
+        tiposCambiaron = true;
+      }
+    }
+
+    if (autoridadesCambiaron) {
+      saveList(STORAGE_KEYS.AUTORIDADES, nuevosAutores.sort(esCollator.compare));
+    }
+    if (tiposCambiaron) {
+      saveAuthorityTypesMap(typesMap);
+    }
   }
 };
 
@@ -289,7 +314,7 @@ export const dbService = {
   importarDatos: async (data: BackupData): Promise<void> => {
     if (!data.recursos || !data.usuarios) throw new Error("Formato de backup inválido");
     
-    saveList(STORAGE_KEYS.RECURSOS, data.recursos);
+    saveList(STORAGE_KEYS.RECURSOS, data.recursos.map(ordenarCamposRecurso));
     localStorage.setItem(STORAGE_KEYS.USUARIOS, JSON.stringify(data.usuarios));
     localStorage.setItem(STORAGE_KEYS.PRESTAMOS, JSON.stringify(data.prestamos));
     localStorage.setItem(STORAGE_KEYS.INDICES, JSON.stringify(data.indices || []));
@@ -459,9 +484,26 @@ export const dbService = {
     recursos.push(nuevo);
     saveList(STORAGE_KEYS.RECURSOS, recursos);
 
-    await registrarAutoresYTemas(recurso);
+    await registrarAutoresYTemas([recurso]);
 
     return nuevo;
+  },
+
+  crearRecursosMasivo: async (nuevosRecursos: Omit<Recurso, 'id'>[]): Promise<Recurso[]> => {
+    if (nuevosRecursos.length === 0) return [];
+    const recursos = getList<Recurso>(STORAGE_KEYS.RECURSOS);
+    let nextId = (Math.max(...recursos.map(r => r.id), 0) || 0) + 1;
+
+    const creados: Recurso[] = [];
+    for (const rec of nuevosRecursos) {
+      const nuevo = ordenarCamposRecurso({ id: nextId++, ...rec });
+      recursos.push(nuevo);
+      creados.push(nuevo);
+    }
+
+    saveList(STORAGE_KEYS.RECURSOS, recursos);
+    await registrarAutoresYTemas(nuevosRecursos);
+    return creados;
   },
 
   actualizarRecurso: async (recurso: Recurso): Promise<void> => {
@@ -471,56 +513,13 @@ export const dbService = {
       recursos[index] = ordenarCamposRecurso(recurso);
       saveList(STORAGE_KEYS.RECURSOS, recursos);
 
-      await registrarAutoresYTemas(recurso);
+      await registrarAutoresYTemas([recurso]);
       await dbService.depurarAutoridadesHuerfanas();
     }
   },
 
-  actualizarRecursosMasivo: async (recursosNuevos: Recurso[]): Promise<void> => {
-    const recursos = getList<Recurso>(STORAGE_KEYS.RECURSOS);
-    const mapaNuevos = new Map(recursosNuevos.map(r => [r.id, ordenarCamposRecurso(r)]));
-    for (let i = 0; i < recursos.length; i++) {
-      if (mapaNuevos.has(recursos[i].id)) {
-        recursos[i] = mapaNuevos.get(recursos[i].id)!;
-      }
-    }
-    saveList(STORAGE_KEYS.RECURSOS, recursos);
-    for (const r of recursosNuevos) {
-      await registrarAutoresYTemas(r);
-    }
-    await dbService.depurarAutoridadesHuerfanas();
-  },
-  
-  listarRecursos: async (filtro?: string): Promise<Recurso[]> => {
-    let recursos = getList<Recurso>(STORAGE_KEYS.RECURSOS);
-    
-    if (filtro) {
-       const f = normalizarTexto(filtro);
-       const matchArrayOrString = (val: string | string[] | undefined): boolean => {
-         if (!val) return false;
-         if (Array.isArray(val)) {
-           return val.some(i => normalizarTexto(i).includes(f));
-         }
-         return normalizarTexto(val).includes(f);
-       };
-
-       return recursos.filter(r => 
-         normalizarTexto(r.titulo).includes(f) || 
-         (r.mencion_responsabilidad && normalizarTexto(r.mencion_responsabilidad).includes(f)) ||
-         (r.variante_titulo && normalizarTexto(r.variante_titulo).includes(f)) ||
-         (r.titulo_uniforme && normalizarTexto(r.titulo_uniforme).includes(f)) ||
-         (r.titulo_clave && normalizarTexto(r.titulo_clave).includes(f)) ||
-         normalizarTexto(r.responsabilidad_principal.nombre).includes(f) ||
-         (r.responsabilidad_secundaria && r.responsabilidad_secundaria.some(sec => sec.nombre && normalizarTexto(sec.nombre).includes(f))) ||
-         r.temas.some(t => normalizarTexto(t).includes(f)) ||
-         r.ejemplares.some(e => normalizarTexto(e.inventario).includes(f) || (e.ubicacion && normalizarTexto(e.ubicacion).includes(f))) ||
-         (r.contenido && r.contenido.some(c => normalizarTexto(c).includes(f))) ||
-         matchArrayOrString(r.numero_normalizado) ||
-         matchArrayOrString((r as any).numero_nomalizado) ||
-         matchArrayOrString(r.coleccion)
-       );
-    }
-    return recursos;
+  listarRecursos: async (): Promise<Recurso[]> => {
+    return getList<Recurso>(STORAGE_KEYS.RECURSOS);
   },
 
   eliminarRecurso: async (id: number): Promise<void> => {
@@ -647,40 +646,40 @@ export const dbService = {
 
   listarPrestamosActivos: async (usuarioId?: number): Promise<Prestamo[]> => {
     let prestamos = getList<Prestamo>(STORAGE_KEYS.PRESTAMOS);
-    if(usuarioId) {
-        prestamos = prestamos.filter(p => p.usuario_id === usuarioId);
+    if (usuarioId) {
+      prestamos = prestamos.filter(p => p.usuario_id === usuarioId);
     }
     prestamos = prestamos.filter(p => p.estado === EstadoPrestamo.ACTIVO || p.estado === EstadoPrestamo.VENCIDO);
 
-    const usuarios = getList<Usuario>(STORAGE_KEYS.USUARIOS);
-    const recursos = getList<Recurso>(STORAGE_KEYS.RECURSOS);
+    const usuariosById = new Map(getList<Usuario>(STORAGE_KEYS.USUARIOS).map(u => [u.id, u]));
+    const recursosById = new Map(getList<Recurso>(STORAGE_KEYS.RECURSOS).map(r => [r.id, r]));
 
     return prestamos.map(p => {
-        const recurso = recursos.find(r => r.id === p.recurso_id);
-        const usuario = usuarios.find(u => u.id === p.usuario_id);
-        const usuarioNombreCompleto = usuario ? `${usuario.nombre} ${usuario.apellido}` : 'Desconocido';
-        return {
-            ...p,
-            usuario_nombre: usuarioNombreCompleto,
-            usuario_dni: usuario?.dni,
-            recurso_titulo: recurso?.titulo,
-            libro_titulo: recurso?.titulo, // caso de respaldo
-            libro_inventario: p.inventario_ejemplar,
-            recurso_inventarios: recurso ? recurso.ejemplares.map(e => e.inventario) : [p.inventario_ejemplar],
-        };
+      const recurso = recursosById.get(p.recurso_id);
+      const usuario = usuariosById.get(p.usuario_id);
+      const usuarioNombreCompleto = usuario ? `${usuario.nombre} ${usuario.apellido}` : 'Desconocido';
+      return {
+        ...p,
+        usuario_nombre: usuarioNombreCompleto,
+        usuario_dni: usuario?.dni,
+        recurso_titulo: recurso?.titulo,
+        libro_titulo: recurso?.titulo, // caso de respaldo
+        libro_inventario: p.inventario_ejemplar,
+        recurso_inventarios: recurso ? recurso.ejemplares.map(e => e.inventario) : [p.inventario_ejemplar],
+      };
     });
   },
 
   obtenerHistorialPrestamos: async (usuarioId: number): Promise<Prestamo[]> => {
     const prestamos = getList<Prestamo>(STORAGE_KEYS.PRESTAMOS);
-    const usuarios = getList<Usuario>(STORAGE_KEYS.USUARIOS);
-    const recursos = getList<Recurso>(STORAGE_KEYS.RECURSOS);
+    const usuariosById = new Map(getList<Usuario>(STORAGE_KEYS.USUARIOS).map(u => [u.id, u]));
+    const recursosById = new Map(getList<Recurso>(STORAGE_KEYS.RECURSOS).map(r => [r.id, r]));
 
     return prestamos
       .filter(p => p.usuario_id === usuarioId)
       .map(p => {
-        const recurso = recursos.find(r => r.id === p.recurso_id);
-        const usuario = usuarios.find(u => u.id === p.usuario_id);
+        const recurso = recursosById.get(p.recurso_id);
+        const usuario = usuariosById.get(p.usuario_id);
         return {
           ...p,
           usuario_nombre: usuario?.nombre,
@@ -833,53 +832,6 @@ export const dbService = {
       saveAuthorityTypesMap(typesMap);
     }
     return typesMap;
-  },
-
-  actualizarTipoAutoridad: async (autor: string, nuevoTipo: TipoResponsabilidad): Promise<void> => {
-    const autorNormalizado = autor.toLowerCase().trim();
-    const typesMap = getAuthorityTypesMap();
-    typesMap[autorNormalizado] = nuevoTipo;
-    saveAuthorityTypesMap(typesMap);
-
-    // Actualizar también en los recursos del catálogo
-    const recursos = getList<Recurso>(STORAGE_KEYS.RECURSOS);
-    const recursosActualizados = recursos.map(r => {
-      let principalModificada = { ...r.responsabilidad_principal };
-      if (principalModificada.nombre && principalModificada.nombre.toLowerCase().trim() === autorNormalizado) {
-        principalModificada.tipo = nuevoTipo;
-      }
-
-      let secundariasModificadas = (r.responsabilidad_secundaria || []).map(sec => {
-        if (sec.nombre && sec.nombre.toLowerCase().trim() === autorNormalizado) {
-          return { ...sec, tipo: nuevoTipo };
-        }
-        return sec;
-      });
-
-      return {
-        ...r,
-        responsabilidad_principal: principalModificada,
-        responsabilidad_secundaria: secundariasModificadas
-      };
-    });
-    saveList(STORAGE_KEYS.RECURSOS, recursosActualizados);
-  },
-
-  agregarAutoridad: async (autor: string, tipo: TipoResponsabilidad = 'AUTOR'): Promise<void> => {
-    const trimmed = autor.trim();
-    if (!trimmed) return;
-    const norm = trimmed.toLowerCase();
-
-    const autoridades = await dbService.listarAutoridades();
-    const existe = autoridades.some(a => a.toLowerCase().trim() === norm);
-    if (!existe) {
-      const nuevas = [...autoridades, trimmed].sort(esCollator.compare);
-      saveList(STORAGE_KEYS.AUTORIDADES, nuevas);
-    }
-
-    const typesMap = getAuthorityTypesMap();
-    typesMap[norm] = tipo;
-    saveAuthorityTypesMap(typesMap);
   },
 
   eliminarAutoridad: async (autor: string): Promise<void> => {

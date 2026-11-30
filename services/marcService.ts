@@ -1,7 +1,10 @@
 import { Recurso, Ejemplar, EstadoRecurso, Responsabilidad, TipoResponsabilidad } from '../types';
 import { dbService } from './dbService';
-import { cleanPunctuation, esAutorDuplicado, cleanAuthorDate, normalizarTexto } from '../utils/textUtils';
+import { cleanPunctuation, esAutorDuplicado, cleanAuthorDate } from '../utils/textUtils';
 import {
+  cleanMarcDimensiones,
+  cleanMarcMaterialComplementario,
+  cleanMarcOtrosDetallesFisicos,
   detectMarcMaterialType,
   formatMarcCorporate,
   formatMarcMeeting,
@@ -179,124 +182,417 @@ function parseIsoSubfieldsMulti(value: string): NormalizedSubfields {
   return out;
 }
 
+interface RawIso2709Record {
+  index: number;
+  recType: string;
+  bibLevel: string;
+  fields: Record<string, string[]>;
+}
+
+interface Iso2709StreamResult {
+  recordsCount: number;
+  decodeErrors: { index: number; message: string }[];
+  records: RawIso2709Record[];
+}
+
+function parseIso2709Stream(
+  arrayBuffer: ArrayBuffer,
+  decodeField: (bytes: Uint8Array) => string,
+  stripTrailingBytes: number[]
+): Iso2709StreamResult {
+  const uint8 = new Uint8Array(arrayBuffer);
+  const cleanedBytes: number[] = [];
+  for (let i = 0; i < uint8.length; i++) {
+    const b = uint8[i];
+    if (b !== 10 && b !== 13) {
+      cleanedBytes.push(b);
+    }
+  }
+
+  const totalLength = cleanedBytes.length;
+  let pointer = 0;
+  let recordsCount = 0;
+  const records: RawIso2709Record[] = [];
+  const decodeErrors: { index: number; message: string }[] = [];
+
+  while (pointer < totalLength) {
+    if (pointer + 5 > totalLength) break;
+
+    const lenStr = String.fromCharCode(
+      cleanedBytes[pointer],
+      cleanedBytes[pointer + 1],
+      cleanedBytes[pointer + 2],
+      cleanedBytes[pointer + 3],
+      cleanedBytes[pointer + 4]
+    );
+    const len = parseInt(lenStr, 10);
+    if (isNaN(len) || len <= 0) {
+      pointer++;
+      continue;
+    }
+
+    if (pointer + len > totalLength) {
+      decodeErrors.push({
+        index: recordsCount + 1,
+        message: `Registro #${recordsCount + 1}: Longitud especificada de ${len} supera el tamaño restante del archivo.`
+      });
+      break;
+    }
+
+    const recordBytes = new Uint8Array(cleanedBytes.slice(pointer, pointer + len));
+    pointer += len;
+    recordsCount++;
+
+    try {
+      const baseAddressStr = String.fromCharCode(
+        recordBytes[12],
+        recordBytes[13],
+        recordBytes[14],
+        recordBytes[15],
+        recordBytes[16]
+      );
+      const baseAddress = parseInt(baseAddressStr, 10);
+      if (isNaN(baseAddress)) {
+        decodeErrors.push({
+          index: recordsCount,
+          message: `Registro #${recordsCount}: Dirección base no válida.`
+        });
+        continue;
+      }
+
+      const directoryStr = String.fromCharCode(...recordBytes.slice(24, baseAddress));
+      const entries: { tag: string; length: number; offset: number }[] = [];
+      for (let d = 0; d < directoryStr.length - 1; d += 12) {
+        if (d + 12 > directoryStr.length) break;
+        const entryStr = directoryStr.slice(d, d + 12);
+        if (entryStr.startsWith('\x1e') || entryStr.startsWith('#')) break;
+
+        entries.push({
+          tag: entryStr.slice(0, 3),
+          length: parseInt(entryStr.slice(3, 7), 10),
+          offset: parseInt(entryStr.slice(7, 12), 10)
+        });
+      }
+
+      const fields: Record<string, string[]> = {};
+      for (const entry of entries) {
+        const fieldStart = baseAddress + entry.offset;
+        const fieldEnd = fieldStart + entry.length;
+        if (fieldEnd > recordBytes.length) continue;
+
+        let fieldBytes = recordBytes.slice(fieldStart, fieldEnd);
+        if (fieldBytes.length > 0 && stripTrailingBytes.includes(fieldBytes[fieldBytes.length - 1])) {
+          fieldBytes = fieldBytes.slice(0, -1);
+        }
+
+        const value = decodeField(fieldBytes);
+        if (!fields[entry.tag]) fields[entry.tag] = [];
+        fields[entry.tag].push(value);
+      }
+
+      records.push({
+        index: recordsCount,
+        recType: recordBytes.length > 6 ? String.fromCharCode(recordBytes[6]) : '',
+        bibLevel: recordBytes.length > 7 ? String.fromCharCode(recordBytes[7]) : '',
+        fields
+      });
+    } catch (err: any) {
+      decodeErrors.push({
+        index: recordsCount,
+        message: `Error al decodificar registro #${recordsCount}: ${err?.message || err}`
+      });
+      console.error(`Error decoding record #${recordsCount}:`, err);
+    }
+  }
+
+  return { recordsCount, decodeErrors, records };
+}
+
+function normalizeInventarioCode(raw?: string): string | undefined {
+  const clean = cleanPunctuation(raw)?.trim();
+  if (!clean) return undefined;
+  if (/^\d+$/.test(clean)) {
+    return String(parseInt(clean, 10)).padStart(4, '0');
+  }
+  return clean;
+}
+
+function parseAguapey859Ejemplares(
+  rawFields: string[] | undefined,
+  getSub: (raw: string) => NormalizedSubfields,
+  mapAvailability: boolean
+): Ejemplar[] {
+  const ejemplares: Ejemplar[] = [];
+  for (const raw of rawFields || []) {
+    const sub = getSub(raw);
+    const inventario = normalizeInventarioCode(sub['a']?.[0]);
+    if (!inventario) continue;
+
+    const ubicacion = [
+      cleanPunctuation(sub['l']?.[0]),
+      cleanPunctuation(sub['m']?.[0]),
+      cleanPunctuation(sub['n']?.[0]),
+      cleanPunctuation(sub['c']?.[0])
+    ]
+      .filter(Boolean)
+      .join(' ')
+      .trim();
+
+    let estado = EstadoRecurso.DISPONIBLE;
+    if (mapAvailability) {
+      const dispoRaw = (sub['d']?.[0] || '').toLowerCase().trim();
+      if (
+        dispoRaw.includes('no disponible') ||
+        dispoRaw.includes('no-disponible') ||
+        dispoRaw === 'no' ||
+        dispoRaw.includes('reparac') ||
+        dispoRaw.includes('taller') ||
+        dispoRaw.includes('baja') ||
+        dispoRaw.includes('retirado')
+      ) {
+        estado = EstadoRecurso.NO_DISPONIBLE;
+      } else if (dispoRaw.includes('perdido') || dispoRaw.includes('extraviado')) {
+        estado = EstadoRecurso.PERDIDO;
+      } else if (dispoRaw.includes('prestado')) {
+        estado = EstadoRecurso.PRESTADO;
+      } else if (dispoRaw.includes('sala')) {
+        estado = EstadoRecurso.SALA;
+      }
+    }
+
+    ejemplares.push({
+      inventario,
+      estado,
+      ubicacion: ubicacion || undefined
+    });
+  }
+  return ejemplares;
+}
+
+function extractPhysicalAndMediaDetails(
+  fields: Record<string, string[]>,
+  tipo_material: string,
+  gmd: string,
+  getSub: (raw: string) => NormalizedSubfields
+) {
+  const sub300 = fields['300']?.[0] ? getSub(fields['300'][0]) : undefined;
+  const raw300a = sub300?.['a']?.[0];
+  const raw300b = sub300?.['b']?.[0];
+  const raw300c = sub300?.['c']?.[0];
+  const raw300e = sub300?.['e']?.[0];
+
+  const extension = cleanPunctuation(raw300a);
+  const otros_detalles_fisicos = cleanMarcOtrosDetallesFisicos(raw300b);
+  const dimensiones = cleanMarcDimensiones(raw300c);
+  const material_complementario = cleanMarcMaterialComplementario(raw300e);
+
+  let soporte_fisico: string | undefined = undefined;
+  if (gmd) {
+    soporte_fisico = gmd.replace(/[\[\]]/g, '').trim();
+  } else if (fields['338']?.[0]) {
+    soporte_fisico = cleanPunctuation(getSub(fields['338'][0])['a']?.[0]);
+  } else if (raw300e) {
+    soporte_fisico = cleanPunctuation(raw300e);
+  }
+
+  let color: string | undefined = undefined;
+  const cleanedDetails = cleanPunctuation(raw300b);
+  if (
+    cleanedDetails &&
+    (cleanedDetails.toLowerCase().includes('col') ||
+      cleanedDetails.toLowerCase().includes('b/n') ||
+      cleanedDetails.toLowerCase().includes('color') ||
+      cleanedDetails.toLowerCase().includes('negro'))
+  ) {
+    color = cleanedDetails;
+  }
+
+  const get306OrParenDuration = (): string | undefined => {
+    if (fields['306']?.[0]) return cleanPunctuation(fields['306'][0]);
+    const match = raw300a?.match(/\(([^)]+)\)/);
+    return match ? match[1] : undefined;
+  };
+
+  let formato_audio: string | undefined = undefined;
+  let detalles_reproduccion: string | undefined = undefined;
+  let duracion: string | undefined = undefined;
+  if (tipo_material === 'Audio') {
+    formato_audio = extension;
+    detalles_reproduccion = cleanedDetails;
+    duracion = get306OrParenDuration();
+  }
+
+  let instrumentacion: string | undefined = undefined;
+  let clave_tono: string | undefined = undefined;
+  if (tipo_material === 'Partituras') {
+    if (fields['240']?.[0]) {
+      const sub240 = getSub(fields['240'][0]);
+      instrumentacion = cleanPunctuation(sub240['m']?.[0]);
+      clave_tono = cleanPunctuation(sub240['r']?.[0]);
+    }
+    if (!instrumentacion && fields['382']?.[0]) {
+      instrumentacion = cleanPunctuation(getSub(fields['382'][0])['a']?.[0]);
+    }
+  }
+
+  let formato_video: string | undefined = undefined;
+  let sistema_grabacion: string | undefined = undefined;
+  if (tipo_material === 'Video') {
+    formato_video = extension;
+    sistema_grabacion = cleanedDetails;
+    duracion = get306OrParenDuration();
+  }
+
+  let descripcion_objeto: string | undefined = undefined;
+  let dimensiones_3d: string | undefined = undefined;
+  if (tipo_material === 'Objetos') {
+    descripcion_objeto = extension || cleanedDetails;
+    dimensiones_3d = cleanPunctuation(raw300c);
+  }
+
+  return {
+    extension,
+    otros_detalles_fisicos,
+    dimensiones,
+    material_complementario,
+    soporte_fisico,
+    color,
+    formato_audio,
+    duracion,
+    detalles_reproduccion,
+    instrumentacion,
+    clave_tono,
+    formato_video,
+    sistema_grabacion,
+    descripcion_objeto,
+    dimensiones_3d
+  };
+}
+
+function extractCommonMarcFields(
+  fields: Record<string, string[]>,
+  getSub: (raw: string) => NormalizedSubfields,
+  normalizeSubjects: boolean
+) {
+  let titulo_uniforme: string | undefined = undefined;
+  if (fields['240']?.[0]) {
+    titulo_uniforme = cleanPunctuation(getSub(fields['240'][0])['a']?.[0]);
+  } else if (fields['130']?.[0]) {
+    titulo_uniforme = cleanPunctuation(getSub(fields['130'][0])['a']?.[0]);
+  }
+
+  const edicion = fields['250']?.[0]
+    ? cleanPunctuation(getSub(fields['250'][0])['a']?.[0])
+    : undefined;
+
+  const coleccion: string[] = [];
+  for (const sf of [...(fields['490'] || []), ...(fields['440'] || [])]) {
+    const colName = cleanPunctuation(getSub(sf)['a']?.[0]);
+    if (colName) coleccion.push(colName);
+  }
+
+  const numero_normalizado: string[] = [];
+  for (const tag of ['020', '022']) {
+    for (const val of fields[tag] || []) {
+      const normVal = cleanPunctuation(getSub(val)['a']?.[0]);
+      if (normVal) numero_normalizado.push(normVal);
+    }
+  }
+
+  const frecuencia = fields['310']?.[0]
+    ? cleanPunctuation(getSub(fields['310'][0])['a']?.[0])
+    : undefined;
+  const volumen_numero = fields['362']?.[0]
+    ? cleanPunctuation(getSub(fields['362'][0])['a']?.[0])
+    : undefined;
+
+  let existencias: string | undefined = undefined;
+  if (fields['866']) {
+    const extList = fields['866']
+      .map(val => {
+        const sub = getSub(val);
+        return cleanPunctuation(sub['a']?.[0]) || cleanPunctuation(sub['_raw']?.[0]);
+      })
+      .filter((v): v is string => Boolean(v));
+    if (extList.length > 0) existencias = extList.join('; ');
+  }
+
+  let escala: string | undefined = undefined;
+  let proyeccion: string | undefined = undefined;
+  let coordenadas: string | undefined = undefined;
+  if (fields['255']?.[0]) {
+    const sub255 = getSub(fields['255'][0]);
+    escala = cleanPunctuation(sub255['a']?.[0]);
+    proyeccion = cleanPunctuation(sub255['b']?.[0]);
+    coordenadas = cleanPunctuation(sub255['c']?.[0]);
+  }
+
+  const temasSet = new Set<string>();
+  for (const tag of ['650', '600', '610', '651']) {
+    for (const val of fields[tag] || []) {
+      const rawName = getSub(val)['a']?.[0];
+      const name = normalizeSubjects ? cleanPunctuation(rawName) : rawName;
+      if (name) temasSet.add(name.toUpperCase());
+    }
+  }
+
+  let url_recurso: string | undefined = undefined;
+  if (fields['856']?.[0]) {
+    const sub = getSub(fields['856'][0]);
+    if (sub['u']?.[0]) {
+      url_recurso = sub['u'][0].trim();
+    } else {
+      const rawVal = sub['_raw']?.[0] || fields['856'][0];
+      const urlMatch = rawVal.match(/https?:\/\/[^\s^]+/);
+      if (urlMatch) {
+        url_recurso = urlMatch[0];
+      } else if (normalizeSubjects && rawVal.length > 2) {
+        const cleanRaw = rawVal.substring(2).trim();
+        if (cleanRaw) url_recurso = cleanRaw;
+      }
+    }
+  }
+
+  return {
+    titulo_uniforme,
+    edicion,
+    coleccion,
+    numero_normalizado,
+    frecuencia,
+    volumen_numero,
+    existencias,
+    escala,
+    proyeccion,
+    coordenadas,
+    temas: Array.from(temasSet),
+    url_recurso
+  };
+}
+
 export const marcService = {
   /**
    * Analiza un ArrayBuffer con datos de archivo .iso exportado por Aguapey
    * e importa los registros bibliográficos y ejemplares en dbService.
    */
-  importIsoFile: async (arrayBuffer: ArrayBuffer, onProgress?: (current: number, total: number) => void): Promise<ParseResult> => {
-    const uint8 = new Uint8Array(arrayBuffer);
-    
-    // 1. Eliminar todos los saltos de línea (ASCII 10 y 13) para hacer una secuencia continua
-    const cleanedBytes: number[] = [];
-    for (let i = 0; i < uint8.length; i++) {
-      const b = uint8[i];
-      if (b !== 10 && b !== 13) {
-        cleanedBytes.push(b);
-      }
-    }
-    
-    const totalLength = cleanedBytes.length;
-    let pointer = 0;
-    let recordsCount = 0;
-    let importedCount = 0;
-    let errorCount = 0;
-    
-    const recordsToImport: Omit<Recurso, 'id'>[] = [];
-    
-    // 2. Extraer registros secuencialmente usando sus prefacios de longitud de 5 dígitos
-    while (pointer < totalLength) {
-      if (pointer + 5 > totalLength) {
-        break;
-      }
-      
-      const lenStr = String.fromCharCode(
-        cleanedBytes[pointer],
-        cleanedBytes[pointer + 1],
-        cleanedBytes[pointer + 2],
-        cleanedBytes[pointer + 3],
-        cleanedBytes[pointer + 4]
-      );
-      
-      const len = parseInt(lenStr, 10);
-      if (isNaN(len) || len <= 0) {
-        pointer++; // Avanzar 1 para buscar el siguiente registro posible o romper
-        continue;
-      }
-      
-      if (pointer + len > totalLength) {
-        errorCount++;
-        break; // Fuera de límites
-      }
-      
-      const recordBytes = new Uint8Array(cleanedBytes.slice(pointer, pointer + len));
-      pointer += len;
-      recordsCount++;
-      
-      try {
-        const baseAddressStr = String.fromCharCode(
-          recordBytes[12],
-          recordBytes[13],
-          recordBytes[14],
-          recordBytes[15],
-          recordBytes[16]
-        );
-        const baseAddress = parseInt(baseAddressStr, 10);
-        if (isNaN(baseAddress)) {
-          errorCount++;
-          continue;
-        }
-        
-        // Extraer Directorio (desde el índice de byte 24 hasta baseAddress)
-        // Las entradas del directorio son de 12 bytes: etiqueta (3), longitud (4), desplazamiento (5)
-        const directoryBytes = recordBytes.slice(24, baseAddress);
-        const directoryStr = String.fromCharCode(...directoryBytes);
-        
-        const entries: { tag: string; length: number; offset: number }[] = [];
-        for (let d = 0; d < directoryStr.length - 1; d += 12) {
-          if (d + 12 > directoryStr.length) break;
-          const entryStr = directoryStr.slice(d, d + 12);
-          if (entryStr.startsWith('#')) break; // Terminado
-          
-          const tag = entryStr.slice(0, 3);
-          const length = parseInt(entryStr.slice(3, 7), 10);
-          const offset = parseInt(entryStr.slice(7, 12), 10);
-          
-          entries.push({ tag, length, offset });
-        }
-        
-        // Mapear valores brutos utilizando definiciones de directorio
-        const fields: Record<string, string[]> = {};
-        for (const entry of entries) {
-          const fieldStart = baseAddress + entry.offset;
-          const fieldEnd = fieldStart + entry.length;
-          if (fieldEnd > recordBytes.length) continue;
-          
-          let fieldBytes = recordBytes.slice(fieldStart, fieldEnd);
-          // Eliminar el separador de campo final '#' (ASCII 35) o separadores estándar
-          if (fieldBytes[fieldBytes.length - 1] === 35) {
-            fieldBytes = fieldBytes.slice(0, -1);
-          }
-          
-          const value = decodeCP850(fieldBytes);
-          if (!fields[entry.tag]) {
-            fields[entry.tag] = [];
-          }
-          fields[entry.tag].push(value);
-        }
-        
-        // Pre-analizar 245 para GMD (Designación General del Material en el subcampo $h)
-        let gmd = '';
-        if (fields['245']?.[0]) {
-          const sub = parseSubfields(fields['245'][0]);
-          if (sub['h']) gmd = sub['h'].toLowerCase();
-        }
+  importIsoFile: async (
+    arrayBuffer: ArrayBuffer,
+    onProgress?: (current: number, total: number) => void
+  ): Promise<ParseResult> => {
+    const { recordsCount, decodeErrors, records } = parseIso2709Stream(
+      arrayBuffer,
+      decodeCP850,
+      [35]
+    );
 
-        // Pre-analizar descripción física (campo 300) y hoja de trabajo Aguapey (campo 902)
+    let errorCount = decodeErrors.length;
+    const recordsToImport: Omit<Recurso, 'id'>[] = [];
+
+    for (const { index, recType, bibLevel, fields } of records) {
+      try {
+        const sub245 = fields['245']?.[0] ? parseSubfields(fields['245'][0]) : undefined;
+        const gmd = sub245?.['h'] ? sub245['h'].toLowerCase() : '';
         const physicalDesc = fields['300']?.[0] ? fields['300'][0].toLowerCase() : '';
-        const tag902 = fields['902']?.[0] ? fields['902'][0].trim() : '';
-        const recType = recordBytes.length > 6 ? String.fromCharCode(recordBytes[6]) : '';
-        const bibLevel = recordBytes.length > 7 ? String.fromCharCode(recordBytes[7]) : '';
+        const tag902 = fields['902']?.[0]?.trim() || '';
         const hasSerialIndicators = Boolean(
           fields['222']?.[0] || fields['022']?.[0] || fields['310']?.[0] || fields['362']?.[0]
         );
@@ -307,710 +603,13 @@ export const marcService = {
           gmd,
           physicalDesc,
           hasSerialIndicators,
-          worksheet902: tag902,
+          worksheet902: tag902
         });
 
-        // Título y mención de responsabilidad (MARC 245)
         let titulo = '';
         let mencion_responsabilidad: string | undefined = undefined;
-        let variante_titulo: string | undefined = undefined;
-        
-        if (fields['245'] && fields['245'][0]) {
-          const sub = parseSubfields(fields['245'][0]);
-          mencion_responsabilidad = cleanPunctuation(sub['c']);
-          
-          const subfieldItems = fields['245'][0]
-            .split('^')
-            .slice(1)
-            .map(part => ({
-              key: part.charAt(0),
-              value: cleanPunctuation(part.substring(1)) || ''
-            }))
-            .filter(item => item.key !== 'c' && item.value !== '');
-            
-          if (subfieldItems.length > 0) {
-            let builtTitle = '';
-            for (let i = 0; i < subfieldItems.length; i++) {
-              const item = subfieldItems[i];
-              if (i === 0) {
-                builtTitle = item.value;
-              } else {
-                if (item.key === 'b') {
-                  if (!builtTitle.endsWith(':')) {
-                    builtTitle += ' :';
-                  }
-                  builtTitle += ' ' + item.value;
-                } else if (item.key === 'n' || item.key === 'p') {
-                  if (!builtTitle.endsWith('.')) {
-                    builtTitle += '.';
-                  }
-                  builtTitle += ' ' + item.value;
-                } else {
-                  builtTitle += ' ' + item.value;
-                }
-              }
-            }
-            titulo = cleanPunctuation(builtTitle) || '';
-          } else {
-            titulo = cleanPunctuation(sub['a']) || '';
-          }
-        }
-
-        // Forma variante del título (MARC 246) -> variante_titulo
-        if (fields['246'] && fields['246'][0]) {
-          const sub246 = parseSubfields(fields['246'][0]);
-          const subfieldParts246 = fields['246'][0]
-            .split('^')
-            .slice(1)
-            .map(part => part.substring(1).trim())
-            .filter(Boolean);
-            
-          if (subfieldParts246.length > 0) {
-            variante_titulo = cleanPunctuation(subfieldParts246.join(' '));
-          } else {
-            variante_titulo = cleanPunctuation(sub246['a']);
-          }
-        }
-
-        // Título clave (MARC 222) -> titulo_clave
-        let titulo_clave: string | undefined = undefined;
-        if (fields['222'] && fields['222'][0]) {
-          const sub222 = parseSubfields(fields['222'][0]);
-          const subfieldParts222 = fields['222'][0]
-            .split('^')
-            .slice(1)
-            .map(part => part.substring(1).trim())
-            .filter(Boolean);
-            
-          if (subfieldParts222.length > 0) {
-            titulo_clave = cleanPunctuation(subfieldParts222.join(' '));
-          } else {
-            titulo_clave = cleanPunctuation(sub222['a']);
-          }
-        }
-        
-        // Título Uniforme (MARC 240 o 130) -> titulo_uniforme
-        let titulo_uniforme: string | undefined = undefined;
-        if (fields['240'] && fields['240'][0]) {
-          const sub = parseSubfields(fields['240'][0]);
-          titulo_uniforme = cleanPunctuation(sub['a']);
-        } else if (fields['130'] && fields['130'][0]) {
-          const sub = parseSubfields(fields['130'][0]);
-          titulo_uniforme = cleanPunctuation(sub['a']);
-        }
-        
-        // Omitir o asignar título por defecto si falta el campo 245
-        if (!titulo) {
-          if (titulo_clave) {
-            titulo = titulo_clave;
-          } else {
-            titulo = 'Título Desconocido';
-          }
-        }
-        
-        // Responsabilidades principal (100/110/111) y secundarias (700/710/711)
-        const { responsabilidad_principal, responsabilidad_secundaria } = extractMarcResponsibilities(
-          fields,
-          parseIsoSubfieldsMulti
-        );
-        
-        // Información de publicación (MARC 260 o 264)
-        let lugar_publicacion: string | undefined = undefined;
-        let editorial: string | undefined = undefined;
-        let anio: string | undefined = undefined;
-        
-        const pubField = (fields['260'] && fields['260'][0]) || (fields['264'] && fields['264'][0]);
-        if (pubField) {
-          const sub = parseSubfields(pubField);
-          lugar_publicacion = cleanPunctuation(sub['a']);
-          editorial = cleanPunctuation(sub['b']);
-          // Extraer números para la representación del año
-          const rawAnio = cleanPunctuation(sub['c']);
-          if (rawAnio) {
-            const cleanYear = rawAnio.replace(/[^0-9\-]/g, ''); // Conservar dígitos y guiones
-            anio = cleanYear || rawAnio;
-          }
-        }
-        
-        // Descripción física (300)
-        let paginas: string | undefined = undefined;
-        let ilustraciones: string | undefined = undefined;
-        let dimensiones: string | undefined = undefined;
-        let material_complementario: string | undefined = undefined;
-        
-        if (fields['300'] && fields['300'][0]) {
-          const sub = parseSubfields(fields['300'][0]);
-          paginas = cleanPunctuation(sub['a']);
-          ilustraciones = cleanPunctuation(sub['b']);
-          dimensiones = cleanPunctuation(sub['c']);
-          material_complementario = cleanPunctuation(sub['e']);
-        }
-        
-        // Edición (250)
-        let edicion: string | undefined = undefined;
-        if (fields['250'] && fields['250'][0]) {
-          const sub = parseSubfields(fields['250'][0]);
-          edicion = cleanPunctuation(sub['a']);
-        }
-        
-        // Serie / Colección (490 o 440) - Repetible
-        const coleccionesList: string[] = [];
-        const seriesFields = [...(fields['490'] || []), ...(fields['440'] || [])];
-        for (const sf of seriesFields) {
-          const sub = parseSubfields(sf);
-          const colName = cleanPunctuation(sub['a']);
-          if (colName) {
-            coleccionesList.push(colName);
-          }
-        }
-        
-        // ISBN (020) - repetible
-        const isbnList: string[] = [];
-        if (fields['020']) {
-          for (const val of fields['020']) {
-            const sub = parseSubfields(val);
-            const rawIsbn = cleanPunctuation(sub['a']);
-            if (rawIsbn) {
-              isbnList.push(rawIsbn);
-            }
-          }
-        }
-
-        // --- ANÁLISIS DE CAMPOS ESPECÍFICOS DE TIPOS DE MATERIAL EXTRA RCAA2 ---
-        const issnList: string[] = [];
-        if (fields['022']) {
-          for (const val of fields['022']) {
-            const sub = parseSubfields(val);
-            const rawIssn = cleanPunctuation(sub['a']);
-            if (rawIssn) {
-              issnList.push(rawIssn);
-            }
-          }
-        }
-
-        let frecuencia: string | undefined = undefined;
-        if (fields['310'] && fields['310'][0]) {
-          const sub = parseSubfields(fields['310'][0]);
-          frecuencia = cleanPunctuation(sub['a']);
-        }
-
-        let volumen_numero: string | undefined = undefined;
-        if (fields['362'] && fields['362'][0]) {
-          const sub = parseSubfields(fields['362'][0]);
-          volumen_numero = cleanPunctuation(sub['a']);
-        }
-
-        let existencias: string | undefined = undefined;
-        if (fields['866']) {
-          const extList: string[] = [];
-          for (const val of fields['866']) {
-            const sub = parseSubfields(val);
-            const rawVal = cleanPunctuation(sub['a']) || cleanPunctuation(sub['_raw']);
-            if (rawVal) {
-              extList.push(rawVal);
-            }
-          }
-          if (extList.length > 0) {
-            existencias = extList.join('; ');
-          }
-        }
-
-        let escala: string | undefined = undefined;
-        let proyeccion: string | undefined = undefined;
-        let coordenadas: string | undefined = undefined;
-        if (fields['255'] && fields['255'][0]) {
-          const sub = parseSubfields(fields['255'][0]);
-          escala = cleanPunctuation(sub['a']);
-          proyeccion = cleanPunctuation(sub['b']);
-          coordenadas = cleanPunctuation(sub['c']);
-        }
-
-        // Analizar soporte / GMD
-        let soporte_fisico: string | undefined = undefined;
-        if (gmd) {
-          soporte_fisico = gmd.replace(/[\[\]]/g, '').trim();
-        } else if (fields['338'] && fields['338'][0]) {
-          const sub = parseSubfields(fields['338'][0]);
-          soporte_fisico = cleanPunctuation(sub['a']);
-        } else if (fields['300'] && fields['300'][0]) {
-          const sub = parseSubfields(fields['300'][0]);
-          if (sub['e']) {
-            soporte_fisico = cleanPunctuation(sub['e']);
-          }
-        }
-
-        let color: string | undefined = undefined;
-        if (fields['300'] && fields['300'][0]) {
-          const sub = parseSubfields(fields['300'][0]);
-          const details = cleanPunctuation(sub['b']);
-          if (details && (details.toLowerCase().includes('col') || details.toLowerCase().includes('b/n') || details.toLowerCase().includes('color') || details.toLowerCase().includes('negro'))) {
-            color = details;
-          }
-        }
-
-        let formato_audio: string | undefined = undefined;
-        let duracion: string | undefined = undefined;
-        let detalles_reproduccion: string | undefined = undefined;
-        if (tipo_material === 'Audio') {
-          if (fields['300'] && fields['300'][0]) {
-            const sub = parseSubfields(fields['300'][0]);
-            formato_audio = cleanPunctuation(sub['a']);
-            detalles_reproduccion = cleanPunctuation(sub['b']);
-          }
-          if (fields['306'] && fields['306'][0]) {
-            duracion = cleanPunctuation(fields['306'][0]);
-          } else if (fields['300'] && fields['300'][0]) {
-            const aVal = parseSubfields(fields['300'][0])['a'];
-            const match = aVal?.match(/\(([^)]+)\)/);
-            if (match) {
-              duracion = match[1];
-            }
-          }
-        }
-
-        let instrumentacion: string | undefined = undefined;
-        let clave_tono: string | undefined = undefined;
-        if (tipo_material === 'Partituras') {
-          if (fields['240'] && fields['240'][0]) {
-            const sub = parseSubfields(fields['240'][0]);
-            instrumentacion = cleanPunctuation(sub['m']);
-            clave_tono = cleanPunctuation(sub['r']);
-          }
-          if (!instrumentacion && fields['382'] && fields['382'][0]) {
-            const sub = parseSubfields(fields['382'][0]);
-            instrumentacion = cleanPunctuation(sub['a']);
-          }
-        }
-
-        let formato_video: string | undefined = undefined;
-        let sistema_grabacion: string | undefined = undefined;
-        if (tipo_material === 'Video') {
-          if (fields['300'] && fields['300'][0]) {
-            const sub = parseSubfields(fields['300'][0]);
-            formato_video = cleanPunctuation(sub['a']);
-            sistema_grabacion = cleanPunctuation(sub['b']);
-          }
-          if (fields['306'] && fields['306'][0]) {
-            duracion = cleanPunctuation(fields['306'][0]);
-          } else if (fields['300'] && fields['300'][0]) {
-            const aVal = parseSubfields(fields['300'][0])['a'];
-            const match = aVal?.match(/\(([^)]+)\)/);
-            if (match) {
-              duracion = match[1];
-            }
-          }
-        }
-
-        let descripcion_objeto: string | undefined = undefined;
-        let dimensiones_3d: string | undefined = undefined;
-        if (tipo_material === 'Objetos') {
-          if (fields['300'] && fields['300'][0]) {
-            const sub = parseSubfields(fields['300'][0]);
-            descripcion_objeto = cleanPunctuation(sub['a']) || cleanPunctuation(sub['b']);
-            dimensiones_3d = cleanPunctuation(sub['c']);
-          }
-        }
-        
-        // Notes (range 500-599, specifically 500)
-        const notasList: string[] = [];
-        const noteTags = ['500', '504', '520'];
-        for (const tag of noteTags) {
-          if (fields[tag]) {
-            for (const val of fields[tag]) {
-              const sub = parseSubfields(val);
-              let parsedNote = '';
-              
-              if (sub['_raw']) {
-                // Eliminar los dos primeros caracteres de indicadores (ej: "0#", "  ", "# ")
-                let rawWithNoIndicators = sub['_raw'];
-                if (rawWithNoIndicators.length > 2) {
-                  rawWithNoIndicators = rawWithNoIndicators.replace(/^([0-9#\s]{2})/, '');
-                }
-                parsedNote = cleanPunctuation(rawWithNoIndicators) || '';
-              } else {
-                // Unir subcampos excluyendo prefijos de indicadores
-                const subfieldValues = Object.entries(sub)
-                  .filter(([k]) => k !== '_raw')
-                  .map(([_, v]) => cleanPunctuation(v))
-                  .filter(Boolean) as string[];
-                
-                parsedNote = subfieldValues.join(' ');
-              }
-
-              if (parsedNote) {
-                notasList.push(parsedNote);
-              }
-            }
-          }
-        }
-
-        // Contenidos (MARC 505) - Campo repetible
-        const contenidoList: string[] = [];
-        if (fields['505']) {
-          for (const val of fields['505']) {
-            let parsedContent = '';
-            const idx = val.indexOf('^');
-            
-            if (idx === -1) {
-              let rawWithNoIndicators = val;
-              if (rawWithNoIndicators.length > 2) {
-                rawWithNoIndicators = rawWithNoIndicators.replace(/^([0-9#\s]{2})/, '');
-              }
-              parsedContent = cleanPunctuation(rawWithNoIndicators) || '';
-            } else {
-              const subfieldsStr = val.substring(idx);
-              const parts = subfieldsStr.split('^').filter(Boolean);
-              
-              const list: { key: string; value: string }[] = parts.map(part => ({
-                key: part.charAt(0),
-                value: cleanPunctuation(part.substring(1)) || ''
-              })).filter(item => item.value !== '');
-              
-              let formatted = '';
-              for (let i = 0; i < list.length; i++) {
-                const current = list[i];
-                if (i > 0) {
-                  const prev = list[i - 1];
-                  if (prev.key === 't' && current.key === 'r') {
-                    formatted += ' / ';
-                  } else if (current.key === 't') {
-                    formatted += '; ';
-                  } else {
-                    formatted += ' ';
-                  }
-                }
-                formatted += current.value;
-              }
-              parsedContent = formatted;
-            }
-
-            if (parsedContent) {
-              contenidoList.push(parsedContent);
-            }
-          }
-        }
-        
-        // Temas / Descriptores (MARC 650)
-        const temasList: string[] = [];
-        const subjectTags = ['650', '600', '610', '651'];
-        for (const tag of subjectTags) {
-          if (fields[tag]) {
-            for (const val of fields[tag]) {
-              // Los campos de temas generalmente tienen indicadores, ej: '#4^aLITERATURA'
-              const sub = parseSubfields(val);
-              const name = cleanPunctuation(sub['a']);
-              if (name) {
-                temasList.push(name.toUpperCase());
-              }
-            }
-          }
-        }
-
-        // URL / Recurso Electrónico (MARC 856)
-        let url_recurso: string | undefined = undefined;
-        if (fields['856'] && fields['856'][0]) {
-          const sub = parseSubfields(fields['856'][0]);
-          if (sub['u']) {
-            url_recurso = sub['u'].trim();
-          } else {
-            const rawVal = sub['_raw'] || fields['856'][0];
-            const urlMatch = rawVal.match(/https?:\/\/[^\s^]+/);
-            if (urlMatch) {
-              url_recurso = urlMatch[0];
-            } else if (rawVal.length > 2) {
-              const cleanRaw = rawVal.substring(2).trim();
-              if (cleanRaw) {
-                url_recurso = cleanRaw;
-              }
-            }
-          }
-        }
-        
-        // Inventario y existencias (etiqueta personalizada de Aguapey 859)
-        const ejemplares: Ejemplar[] = [];
-        if (fields['859']) {
-          for (const raw859 of fields['859']) {
-            const sub = parseSubfields(raw859);
-            let inventario = cleanPunctuation(sub['a']);
-            if (inventario) {
-              // Si es una cadena numérica, estandarizarla a 4 dígitos (ej: 000567 -> 0567)
-              if (/^\d+$/.test(inventario)) {
-                const num = parseInt(inventario, 10);
-                inventario = String(num).padStart(4, '0');
-              }
-            }
-            
-            // Construir coordenadas de estante de clasificación (ubicación/sección + clasificación + etiqueta corta de autor + volumen)
-            const signatureLocation = cleanPunctuation(sub['l']);
-            const signatureClass = cleanPunctuation(sub['m']);
-            const signatureAuthor = cleanPunctuation(sub['n']);
-            const signatureVolume = cleanPunctuation(sub['c']);
-            const signatureParts: string[] = [];
-            if (signatureLocation) signatureParts.push(signatureLocation);
-            if (signatureClass) signatureParts.push(signatureClass);
-            if (signatureAuthor) signatureParts.push(signatureAuthor);
-            if (signatureVolume) signatureParts.push(signatureVolume);
-            const ubicacion = signatureParts.join(' ').trim();
-            
-            const dispoRaw = sub['d'] ? sub['d'].toLowerCase().trim() : '';
-            let estadoEjemplar = EstadoRecurso.DISPONIBLE;
-            if (dispoRaw.includes('no disponible') || dispoRaw.includes('no-disponible') || dispoRaw === 'no' || dispoRaw === 'no disponible') {
-              estadoEjemplar = EstadoRecurso.NO_DISPONIBLE;
-            } else if (dispoRaw.includes('reparac') || dispoRaw.includes('taller') || dispoRaw.includes('baja') || dispoRaw.includes('retirado')) {
-              estadoEjemplar = EstadoRecurso.NO_DISPONIBLE;
-            } else if (dispoRaw.includes('perdido') || dispoRaw.includes('extraviado')) {
-              estadoEjemplar = EstadoRecurso.PERDIDO;
-            } else if (dispoRaw.includes('prestado')) {
-              estadoEjemplar = EstadoRecurso.PRESTADO;
-            } else if (dispoRaw.includes('sala')) {
-              estadoEjemplar = EstadoRecurso.SALA;
-            }
-
-            if (inventario) {
-              ejemplares.push({
-                inventario: inventario,
-                estado: estadoEjemplar,
-                ubicacion: ubicacion || undefined
-              });
-            }
-          }
-        }
-        
-        // Añadir una sola copia predeterminada si el registro no incluye existencias
-        if (ejemplares.length === 0) {
-          // ¿Es más seguro mantener vacío o generar un marcador de posición simple?
-          // Mantengamos vacío porque el usuario asocia copias con carpetas reales,
-          // pero podemos permitirles agregar copias en la interfaz de usuario.
-        }
-        
-        const nuevoRecurso: Omit<Recurso, 'id'> = {
-          tipo_material,
-          titulo,
-          mencion_responsabilidad,
-          variante_titulo,
-          titulo_uniforme,
-          titulo_clave,
-          responsabilidad_principal,
-          responsabilidad_secundaria,
-          lugar_publicacion: lugar_publicacion ? [lugar_publicacion] : [],
-          editor: editorial ? [editorial] : [],
-          fecha: anio ? [anio] : [],
-          edicion,
-          extension: paginas,
-          otros_detalles_fisicos: ilustraciones,
-          dimensiones,
-          material_complementario,
-          coleccion: coleccionesList,
-          numero_normalizado: [...isbnList, ...issnList],
-          frecuencia,
-          volumen_numero,
-          existencias,
-          escala,
-          proyeccion,
-          coordenadas,
-          soporte_fisico,
-          color,
-          formato_audio,
-          duracion,
-          detalles_reproduccion,
-          instrumentacion,
-          clave_tono,
-          formato_video,
-          sistema_grabacion,
-          descripcion_objeto,
-          dimensiones_3d,
-          notas: notasList,
-          contenido: contenidoList,
-          temas: Array.from(new Set(temasList)), // Eliminar duplicados
-          url_recurso,
-          ejemplares
-        };
-        
-        recordsToImport.push(nuevoRecurso);
-        
-      } catch (err) {
-        errorCount++;
-        console.error(`Error decoding record #${recordsCount}:`, err);
-      }
-    }
-    
-    // 3. Importación por lotes en el localStorage del sistema con devolución de llamada onProgress
-    const totalRecordsToImport = recordsToImport.length;
-    for (let i = 0; i < totalRecordsToImport; i++) {
-      try {
-        await dbService.crearRecurso(recordsToImport[i]);
-        importedCount++;
-        
-        if (onProgress && i % 10 === 0) {
-          onProgress(i + 1, totalRecordsToImport);
-        }
-      } catch (e) {
-        errorCount++;
-        console.error("Failed to insert book to localStorage db:", e);
-      }
-    }
-    
-    if (onProgress) {
-      onProgress(totalRecordsToImport, totalRecordsToImport);
-    }
-    
-    return {
-      recordsImported: importedCount,
-      recordsSkippedOrError: recordsCount - importedCount + errorCount,
-      totalRecordsFound: recordsCount
-    };
-  },
-
-  /**
-   * Lee un archivo .iso de Aguapey y actualiza ÚNICAMENTE el campo mencion_responsabilidad (MARC 245 $c)
-   * en los registros que ya existen en el catálogo (emparejando por número de inventario o por título + autor),
-   * sin duplicar registros ni alterar préstamos, estados de ejemplares ni ediciones manuales.
-   */
-  actualizarMencionesDesdeIso: async (
-    arrayBuffer: ArrayBuffer
-  ): Promise<{
-    totalRecordsFound: number;
-    recordsWithMencion: number;
-    recordsUpdated: number;
-    recordsUnmatched: number;
-  }> => {
-    const uint8 = new Uint8Array(arrayBuffer);
-
-    const cleanedBytes: number[] = [];
-    for (let i = 0; i < uint8.length; i++) {
-      const b = uint8[i];
-      if (b !== 10 && b !== 13) {
-        cleanedBytes.push(b);
-      }
-    }
-
-    const normalizar = (str?: string) =>
-      normalizarTexto(str || '').replace(/\s+/g, ' ').trim();
-
-    const normalizarInv = (inv?: string) => {
-      const limpio = (inv || '').trim();
-      if (/^\d+$/.test(limpio)) {
-        return String(parseInt(limpio, 10)).padStart(4, '0');
-      }
-      return limpio.toLowerCase();
-    };
-
-    const existentes = await dbService.listarRecursos();
-
-    // Índice rápido por número de inventario normalizado -> Recurso
-    const mapaPorInventario = new Map<string, Recurso>();
-    for (const rec of existentes) {
-      for (const ej of rec.ejemplares || []) {
-        if (ej.inventario) {
-          mapaPorInventario.set(normalizarInv(ej.inventario), rec);
-        }
-      }
-    }
-
-    const totalLength = cleanedBytes.length;
-    let pointer = 0;
-    let totalRecordsFound = 0;
-    let recordsWithMencion = 0;
-    let recordsUnmatched = 0;
-    const recursosModificadosMap = new Map<number, Recurso>();
-
-    while (pointer < totalLength) {
-      if (pointer + 5 > totalLength) break;
-
-      const lenStr = String.fromCharCode(
-        cleanedBytes[pointer],
-        cleanedBytes[pointer + 1],
-        cleanedBytes[pointer + 2],
-        cleanedBytes[pointer + 3],
-        cleanedBytes[pointer + 4]
-      );
-
-      const len = parseInt(lenStr, 10);
-      if (isNaN(len) || len <= 0) {
-        pointer++;
-        continue;
-      }
-
-      if (pointer + len > totalLength) {
-        break;
-      }
-
-      const recordBytes = new Uint8Array(cleanedBytes.slice(pointer, pointer + len));
-      pointer += len;
-      totalRecordsFound++;
-
-      try {
-        const baseAddressStr = String.fromCharCode(
-          recordBytes[12],
-          recordBytes[13],
-          recordBytes[14],
-          recordBytes[15],
-          recordBytes[16]
-        );
-        const baseAddress = parseInt(baseAddressStr, 10);
-        if (isNaN(baseAddress)) continue;
-
-        const directoryBytes = recordBytes.slice(24, baseAddress);
-        const directoryStr = String.fromCharCode(...directoryBytes);
-
-        const entries: { tag: string; length: number; offset: number }[] = [];
-        for (let d = 0; d < directoryStr.length - 1; d += 12) {
-          if (d + 12 > directoryStr.length) break;
-          const entryStr = directoryStr.slice(d, d + 12);
-          if (entryStr.startsWith('#')) break;
-
-          const tag = entryStr.slice(0, 3);
-          const length = parseInt(entryStr.slice(3, 7), 10);
-          const offset = parseInt(entryStr.slice(7, 12), 10);
-
-          entries.push({ tag, length, offset });
-        }
-
-        const fields: Record<string, string[]> = {};
-        for (const entry of entries) {
-          const fieldStart = baseAddress + entry.offset;
-          const fieldEnd = fieldStart + entry.length;
-          if (fieldEnd > recordBytes.length) continue;
-
-          let fieldBytes = recordBytes.slice(fieldStart, fieldEnd);
-          if (fieldBytes[fieldBytes.length - 1] === 35) {
-            fieldBytes = fieldBytes.slice(0, -1);
-          }
-
-          const value = decodeCP850(fieldBytes);
-          if (!fields[entry.tag]) {
-            fields[entry.tag] = [];
-          }
-          fields[entry.tag].push(value);
-        }
-
-        if (!fields['245'] || !fields['245'][0]) continue;
-
-        const sub245 = parseSubfields(fields['245'][0]);
-        const mencion_responsabilidad = cleanPunctuation(sub245['c']);
-        if (!mencion_responsabilidad) continue;
-
-        recordsWithMencion++;
-
-        // 1. Intentar emparejar por número de inventario (859 ^a)
-        let recursoEncontrado: Recurso | undefined = undefined;
-        if (fields['859']) {
-          for (const raw859 of fields['859']) {
-            const sub859 = parseSubfields(raw859);
-            const inv = cleanPunctuation(sub859['a']);
-            if (inv) {
-              const match = mapaPorInventario.get(normalizarInv(inv));
-              if (match) {
-                recursoEncontrado = match;
-                break;
-              }
-            }
-          }
-        }
-
-        // 2. Respaldo: si no se encontró por inventario, buscar por Título (+ Autor principal)
-        if (!recursoEncontrado) {
-          let titulo = '';
+        if (fields['245']?.[0] && sub245) {
+          mencion_responsabilidad = cleanPunctuation(sub245['c']);
           const subfieldItems = fields['245'][0]
             .split('^')
             .slice(1)
@@ -1027,11 +626,9 @@ export const marcService = {
               if (i === 0) {
                 builtTitle = item.value;
               } else if (item.key === 'b') {
-                if (!builtTitle.endsWith(':')) builtTitle += ' :';
-                builtTitle += ' ' + item.value;
+                builtTitle += (builtTitle.endsWith(':') ? ' ' : ' : ') + item.value;
               } else if (item.key === 'n' || item.key === 'p') {
-                if (!builtTitle.endsWith('.')) builtTitle += '.';
-                builtTitle += ' ' + item.value;
+                builtTitle += (builtTitle.endsWith('.') ? ' ' : '. ') + item.value;
               } else {
                 builtTitle += ' ' + item.value;
               }
@@ -1040,54 +637,137 @@ export const marcService = {
           } else {
             titulo = cleanPunctuation(sub245['a']) || '';
           }
+        }
 
-          let autorIso = '';
-          if (fields['100'] && fields['100'][0]) {
-            const sub100 = parseSubfields(fields['100'][0]);
-            const name = cleanPunctuation(sub100['a']);
-            const dates = cleanAuthorDate(sub100['d']);
-            if (name) autorIso = dates ? `${name}, ${dates}` : name;
-          } else if (fields['110'] && fields['110'][0]) {
-            autorIso = cleanPunctuation(parseSubfields(fields['110'][0])['a']) || '';
-          } else if (fields['111'] && fields['111'][0]) {
-            autorIso = cleanPunctuation(parseSubfields(fields['111'][0])['a']) || '';
+        const joinCaretSubfields = (raw?: string): string | undefined => {
+          if (!raw) return undefined;
+          const parts = raw
+            .split('^')
+            .slice(1)
+            .map(part => part.substring(1).trim())
+            .filter(Boolean);
+          return parts.length > 0
+            ? cleanPunctuation(parts.join(' '))
+            : cleanPunctuation(parseSubfields(raw)['a']);
+        };
+
+        const variante_titulo = joinCaretSubfields(fields['246']?.[0]);
+        const titulo_clave = joinCaretSubfields(fields['222']?.[0]);
+        if (!titulo) {
+          titulo = titulo_clave || 'Título Desconocido';
+        }
+
+        const { responsabilidad_principal, responsabilidad_secundaria } = extractMarcResponsibilities(
+          fields,
+          parseIsoSubfieldsMulti
+        );
+
+        let lugar_publicacion: string | undefined = undefined;
+        let editorial: string | undefined = undefined;
+        let anio: string | undefined = undefined;
+        const pubField = fields['260']?.[0] || fields['264']?.[0];
+        if (pubField) {
+          const sub = parseSubfields(pubField);
+          lugar_publicacion = cleanPunctuation(sub['a']);
+          editorial = cleanPunctuation(sub['b']);
+          const rawAnio = cleanPunctuation(sub['c']);
+          if (rawAnio) {
+            anio = rawAnio.replace(/[^0-9\-]/g, '') || rawAnio;
           }
+        }
 
-          const tituloNorm = normalizar(titulo);
-          const autorNorm = normalizar(autorIso);
+        const notas: string[] = [];
+        for (const tag of ['500', '504', '520']) {
+          for (const val of fields[tag] || []) {
+            const sub = parseSubfields(val);
+            const parsedNote = sub['_raw']
+              ? cleanPunctuation(sub['_raw'].length > 2 ? sub['_raw'].replace(/^([0-9#\s]{2})/, '') : sub['_raw']) || ''
+              : (Object.entries(sub)
+                  .filter(([k]) => k !== '_raw')
+                  .map(([, v]) => cleanPunctuation(v))
+                  .filter(Boolean) as string[]).join(' ');
+            if (parsedNote) notas.push(parsedNote);
+          }
+        }
 
-          if (tituloNorm) {
-            recursoEncontrado = existentes.find(
-              r =>
-                normalizar(r.titulo) === tituloNorm &&
-                (!autorNorm || normalizar(r.responsabilidad_principal?.nombre) === autorNorm)
-            );
-            if (!recursoEncontrado) {
-              recursoEncontrado = existentes.find(r => normalizar(r.titulo) === tituloNorm);
+        const contenido: string[] = [];
+        for (const val of fields['505'] || []) {
+          const idx = val.indexOf('^');
+          let parsedContent = '';
+          if (idx === -1) {
+            const stripped = val.length > 2 ? val.replace(/^([0-9#\s]{2})/, '') : val;
+            parsedContent = cleanPunctuation(stripped) || '';
+          } else {
+            const list = val
+              .substring(idx)
+              .split('^')
+              .filter(Boolean)
+              .map(part => ({
+                key: part.charAt(0),
+                value: cleanPunctuation(part.substring(1)) || ''
+              }))
+              .filter(item => item.value !== '');
+
+            for (let i = 0; i < list.length; i++) {
+              if (i > 0) {
+                const prev = list[i - 1];
+                if (prev.key === 't' && list[i].key === 'r') parsedContent += ' / ';
+                else if (list[i].key === 't') parsedContent += '; ';
+                else parsedContent += ' ';
+              }
+              parsedContent += list[i].value;
             }
           }
+          if (parsedContent) contenido.push(parsedContent);
         }
 
-        if (recursoEncontrado) {
-          recursoEncontrado.mencion_responsabilidad = mencion_responsabilidad;
-          recursosModificadosMap.set(recursoEncontrado.id, recursoEncontrado);
-        } else {
-          recordsUnmatched++;
-        }
+        const physicalMedia = extractPhysicalAndMediaDetails(fields, tipo_material, gmd, parseIsoSubfieldsMulti);
+        const common = extractCommonMarcFields(fields, parseIsoSubfieldsMulti, true);
+        const ejemplares = parseAguapey859Ejemplares(fields['859'], parseIsoSubfieldsMulti, true);
+
+        recordsToImport.push({
+          tipo_material,
+          titulo,
+          mencion_responsabilidad,
+          variante_titulo,
+          titulo_uniforme: common.titulo_uniforme,
+          titulo_clave,
+          responsabilidad_principal,
+          responsabilidad_secundaria,
+          lugar_publicacion: lugar_publicacion ? [lugar_publicacion] : [],
+          editor: editorial ? [editorial] : [],
+          fecha: anio ? [anio] : [],
+          edicion: common.edicion,
+          ...physicalMedia,
+          coleccion: common.coleccion,
+          numero_normalizado: common.numero_normalizado,
+          frecuencia: common.frecuencia,
+          volumen_numero: common.volumen_numero,
+          existencias: common.existencias,
+          escala: common.escala,
+          proyeccion: common.proyeccion,
+          coordenadas: common.coordenadas,
+          notas,
+          contenido,
+          temas: common.temas,
+          url_recurso: common.url_recurso,
+          ejemplares
+        });
       } catch (err) {
-        console.error(`Error al actualizar mención en registro #${totalRecordsFound}:`, err);
+        errorCount++;
+        console.error(`Error decoding record #${index}:`, err);
       }
     }
 
-    if (recursosModificadosMap.size > 0) {
-      await dbService.actualizarRecursosMasivo(Array.from(recursosModificadosMap.values()));
+    const created = await dbService.crearRecursosMasivo(recordsToImport);
+    if (onProgress) {
+      onProgress(created.length, recordsToImport.length);
     }
 
     return {
-      totalRecordsFound,
-      recordsWithMencion,
-      recordsUpdated: recursosModificadosMap.size,
-      recordsUnmatched
+      recordsImported: created.length,
+      recordsSkippedOrError: recordsCount - created.length + errorCount,
+      totalRecordsFound: recordsCount
     };
   },
 
@@ -1096,7 +776,7 @@ export const marcService = {
    * e importa los registros en dbService decodificando en UTF-8.
    */
   importMrcFile: async (
-    arrayBuffer: ArrayBuffer, 
+    arrayBuffer: ArrayBuffer,
     onProgress?: (current: number, total: number) => void
   ): Promise<{
     recordsImported: number;
@@ -1104,117 +784,20 @@ export const marcService = {
     totalRecordsFound: number;
     errors: string[];
   }> => {
-    const uint8 = new Uint8Array(arrayBuffer);
-    
-    // 1. Eliminar saltos de línea (ASCII 10 y 13) para formar un flujo continuo
-    const cleanedBytes: number[] = [];
-    for (let i = 0; i < uint8.length; i++) {
-      const b = uint8[i];
-      if (b !== 10 && b !== 13) {
-        cleanedBytes.push(b);
-      }
-    }
-    
-    const totalLength = cleanedBytes.length;
-    let pointer = 0;
-    let recordsCount = 0;
-    let importedCount = 0;
-    const errors: string[] = [];
-    
-    const recordsToImport: Omit<Recurso, 'id'>[] = [];
-    
-    // 2. Extraer registros secuencialmente según la cabecera de 5 dígitos
-    while (pointer < totalLength) {
-      if (pointer + 5 > totalLength) {
-        break;
-      }
-      
-      const lenStr = String.fromCharCode(
-        cleanedBytes[pointer],
-        cleanedBytes[pointer + 1],
-        cleanedBytes[pointer + 2],
-        cleanedBytes[pointer + 3],
-        cleanedBytes[pointer + 4]
-      );
-      
-      const len = parseInt(lenStr, 10);
-      if (isNaN(len) || len <= 0) {
-        pointer++; // Avanzar 1 posición para buscar el siguiente registro
-        continue;
-      }
-      
-      if (pointer + len > totalLength) {
-        errors.push(`Registro #${recordsCount + 1}: Longitud especificada de ${len} supera el tamaño restante del archivo.`);
-        break;
-      }
-      
-      const recordBytes = new Uint8Array(cleanedBytes.slice(pointer, pointer + len));
-      pointer += len;
-      recordsCount++;
-      
-      try {
-        const baseAddressStr = String.fromCharCode(
-          recordBytes[12],
-          recordBytes[13],
-          recordBytes[14],
-          recordBytes[15],
-          recordBytes[16]
-        );
-        const baseAddress = parseInt(baseAddressStr, 10);
-        if (isNaN(baseAddress)) {
-          errors.push(`Registro #${recordsCount}: Dirección base no válida.`);
-          continue;
-        }
-        
-        // Extraer directorio (desde byte 24 hasta la dirección base)
-        const directoryBytes = recordBytes.slice(24, baseAddress);
-        const directoryStr = String.fromCharCode(...directoryBytes);
-        
-        const entries: { tag: string; length: number; offset: number }[] = [];
-        for (let d = 0; d < directoryStr.length - 1; d += 12) {
-          if (d + 12 > directoryStr.length) break;
-          const entryStr = directoryStr.slice(d, d + 12);
-          if (entryStr.startsWith('\x1e') || entryStr.startsWith('#')) break;
-          
-          const tag = entryStr.slice(0, 3);
-          const length = parseInt(entryStr.slice(3, 7), 10);
-          const offset = parseInt(entryStr.slice(7, 12), 10);
-          
-          entries.push({ tag, length, offset });
-        }
-        
-        // Mapear valores utilizando las entradas del directorio
-        const fields: Record<string, string[]> = {};
-        for (const entry of entries) {
-          const fieldStart = baseAddress + entry.offset;
-          const fieldEnd = fieldStart + entry.length;
-          if (fieldEnd > recordBytes.length) continue;
-          
-          let fieldBytes = recordBytes.slice(fieldStart, fieldEnd);
-          // Eliminar separadores de campo al final (\x1e o #)
-          if (fieldBytes[fieldBytes.length - 1] === 30 || fieldBytes[fieldBytes.length - 1] === 35) {
-            fieldBytes = fieldBytes.slice(0, -1);
-          }
-          
-          // Decodificar utilizando UTF-8
-          const value = decodeUTF8(fieldBytes);
-          if (!fields[entry.tag]) {
-            fields[entry.tag] = [];
-          }
-          fields[entry.tag].push(value);
-        }
-        
-        // Analizar subcampo $h del campo 245 (GMD)
-        let gmd = '';
-        if (fields['245']?.[0]) {
-          const sub = parseMrcSubfields(fields['245'][0]);
-          if (sub['h']?.[0]) gmd = sub['h'][0].toLowerCase();
-        }
+    const { recordsCount, decodeErrors, records } = parseIso2709Stream(
+      arrayBuffer,
+      decodeUTF8,
+      [30, 35]
+    );
 
-        // Analizar descripción física (campo 300) y clasificar tipo de material
+    const errors: string[] = decodeErrors.map(e => e.message);
+    const recordsToImport: Omit<Recurso, 'id'>[] = [];
+
+    for (const { index, recType, bibLevel, fields } of records) {
+      try {
+        const sub245 = fields['245']?.[0] ? parseMrcSubfields(fields['245'][0]) : undefined;
+        const gmd = sub245?.['h']?.[0]?.toLowerCase() || '';
         const physicalDesc = fields['300']?.[0] ? fields['300'][0].toLowerCase() : '';
-        const recType = recordBytes.length > 6 ? String.fromCharCode(recordBytes[6]) : '';
-        const bibLevel = recordBytes.length > 7 ? String.fromCharCode(recordBytes[7]) : '';
         const hasSerialIndicators = Boolean(
           fields['222']?.[0] || fields['022']?.[0] || fields['310']?.[0] || fields['362']?.[0]
         );
@@ -1224,517 +807,182 @@ export const marcService = {
           bibLevel,
           gmd,
           physicalDesc,
-          hasSerialIndicators,
+          hasSerialIndicators
         });
 
-        // Título y mención de responsabilidad (MARC 245)
         let titulo = '';
         let mencion_responsabilidad: string | undefined = undefined;
-        let variante_titulo: string | undefined = undefined;
-        
-        if (fields['245'] && fields['245'][0]) {
-          const sub = parseMrcSubfields(fields['245'][0]);
-          const a = sub['a']?.[0];
-          const b = sub['b']?.[0];
-          const c = sub['c']?.[0];
-          const n = sub['n']?.[0];
-          const p = sub['p']?.[0];
-          
-          if (c) {
-            mencion_responsabilidad = cleanPunctuation(c);
+        if (sub245) {
+          if (sub245['c']?.[0]) {
+            mencion_responsabilidad = cleanPunctuation(sub245['c'][0]);
           }
-          
-          let titleParts: string[] = [];
-          if (a) titleParts.push(cleanPunctuation(a) || '');
-          if (b) titleParts.push(': ' + (cleanPunctuation(b) || ''));
-          if (n) titleParts.push('. ' + (cleanPunctuation(n) || ''));
-          if (p) titleParts.push('. ' + (cleanPunctuation(p) || ''));
-          
-          titulo = titleParts.join(' ').replace(/\s+:/g, ' :').replace(/\s+\./g, '.').trim();
-          titulo = cleanPunctuation(titulo) || '';
+          const titleParts: string[] = [];
+          if (sub245['a']?.[0]) titleParts.push(cleanPunctuation(sub245['a'][0]) || '');
+          if (sub245['b']?.[0]) titleParts.push(': ' + (cleanPunctuation(sub245['b'][0]) || ''));
+          if (sub245['n']?.[0]) titleParts.push('. ' + (cleanPunctuation(sub245['n'][0]) || ''));
+          if (sub245['p']?.[0]) titleParts.push('. ' + (cleanPunctuation(sub245['p'][0]) || ''));
+          titulo = cleanPunctuation(
+            titleParts.join(' ').replace(/\s+:/g, ' :').replace(/\s+\./g, '.').trim()
+          ) || '';
         }
 
-        // Forma variante del título (MARC 246)
-        if (fields['246'] && fields['246'][0]) {
-          const sub246 = parseMrcSubfields(fields['246'][0]);
-          const a = sub246['a']?.[0];
-          if (a) {
-            variante_titulo = cleanPunctuation(a);
-          }
-        }
+        const variante_titulo = fields['246']?.[0]
+          ? cleanPunctuation(parseMrcSubfields(fields['246'][0])['a']?.[0])
+          : undefined;
+        const titulo_clave = fields['222']?.[0]
+          ? cleanPunctuation(parseMrcSubfields(fields['222'][0])['a']?.[0])
+          : undefined;
 
-        // Título Clave (MARC 222)
-        let titulo_clave: string | undefined = undefined;
-        if (fields['222'] && fields['222'][0]) {
-          const sub222 = parseMrcSubfields(fields['222'][0]);
-          const a = sub222['a']?.[0];
-          if (a) {
-            titulo_clave = cleanPunctuation(a);
-          }
-        }
-        
-        // Título Uniforme (MARC 240 o 130) -> titulo_uniforme
-        let titulo_uniforme: string | undefined = undefined;
-        if (fields['240'] && fields['240'][0]) {
-          const sub240 = parseMrcSubfields(fields['240'][0]);
-          const a = sub240['a']?.[0];
-          if (a) titulo_uniforme = cleanPunctuation(a);
-        } else if (fields['130'] && fields['130'][0]) {
-          const sub130 = parseMrcSubfields(fields['130'][0]);
-          const a = sub130['a']?.[0];
-          if (a) titulo_uniforme = cleanPunctuation(a);
-        }
-        
-        // Omitir o asignar título por defecto si no existe
         if (!titulo) {
           if (titulo_clave) {
             titulo = titulo_clave;
           } else {
             titulo = 'Título Desconocido';
-            errors.push(`Registro #${recordsCount}: Título no encontrado (campo 245 vacío o ausente).`);
+            errors.push(`Registro #${index}: Título no encontrado (campo 245 vacío o ausente).`);
           }
         }
-        
-        // Responsabilidades principal (100/110/111) y secundarias (700/710/711)
+
         const { responsabilidad_principal, responsabilidad_secundaria } = extractMarcResponsibilities(
           fields,
           parseMrcSubfields,
           'Sin autor'
         );
-        
-        // Información de publicación (MARC 260 o 264)
+
         const lugar_publicacion: string[] = [];
         const editor: string[] = [];
         const fecha: string[] = [];
-        
-        const pubField = (fields['260'] && fields['260'][0]) || (fields['264'] && fields['264'][0]);
+        const pubField = fields['260']?.[0] || fields['264']?.[0];
         if (pubField) {
           const sub = parseMrcSubfields(pubField);
-          const a = sub['a']?.[0];
-          const b = sub['b']?.[0];
-          const c = sub['c']?.[0];
-          
-          if (a) lugar_publicacion.push(cleanPunctuation(a) || '');
-          if (b) editor.push(cleanPunctuation(b) || '');
-          if (c) {
-            const cleanYear = c.replace(/[^0-9\-]/g, '');
-            fecha.push(cleanYear || cleanPunctuation(c) || '');
-          }
-        }
-        
-        // Descripción física (300)
-        let paginas: string | undefined = undefined;
-        let otros_detalles_fisicos: string | undefined = undefined;
-        let dimensiones: string | undefined = undefined;
-        let material_complementario: string | undefined = undefined;
-        
-        if (fields['300'] && fields['300'][0]) {
-          const sub = parseMrcSubfields(fields['300'][0]);
-          paginas = cleanPunctuation(sub['a']?.[0]);
-          otros_detalles_fisicos = cleanPunctuation(sub['b']?.[0]);
-          dimensiones = cleanPunctuation(sub['c']?.[0]);
-          material_complementario = cleanPunctuation(sub['e']?.[0]);
-        }
-        
-        // Edición (250)
-        let edicion: string | undefined = undefined;
-        if (fields['250'] && fields['250'][0]) {
-          const sub = parseMrcSubfields(fields['250'][0]);
-          edicion = cleanPunctuation(sub['a']?.[0]);
-        }
-        
-        // Serie / Colección (490 o 440)
-        const coleccionesList: string[] = [];
-        const seriesFields = [...(fields['490'] || []), ...(fields['440'] || [])];
-        for (const sf of seriesFields) {
-          const sub = parseMrcSubfields(sf);
-          const colName = sub['a']?.[0];
-          if (colName) {
-            coleccionesList.push(cleanPunctuation(colName) || '');
-          }
-        }
-        
-        // ISBN (020)
-        const isbnList: string[] = [];
-        if (fields['020']) {
-          for (const val of fields['020']) {
-            const sub = parseMrcSubfields(val);
-            const rawIsbn = sub['a']?.[0];
-            if (rawIsbn) {
-              isbnList.push(cleanPunctuation(rawIsbn) || '');
-            }
+          if (sub['a']?.[0]) lugar_publicacion.push(cleanPunctuation(sub['a'][0]) || '');
+          if (sub['b']?.[0]) editor.push(cleanPunctuation(sub['b'][0]) || '');
+          if (sub['c']?.[0]) {
+            const c = sub['c'][0];
+            fecha.push(c.replace(/[^0-9\-]/g, '') || cleanPunctuation(c) || '');
           }
         }
 
-        // ISSN (022)
-        const issnList: string[] = [];
-        if (fields['022']) {
-          for (const val of fields['022']) {
-            const sub = parseMrcSubfields(val);
-            const rawIssn = sub['a']?.[0];
-            if (rawIssn) {
-              issnList.push(cleanPunctuation(rawIssn) || '');
-            }
-          }
-        }
-
-        let frecuencia: string | undefined = undefined;
-        if (fields['310'] && fields['310'][0]) {
-          const sub = parseMrcSubfields(fields['310'][0]);
-          frecuencia = cleanPunctuation(sub['a']?.[0]);
-        }
-
-        let volumen_numero: string | undefined = undefined;
-        if (fields['362'] && fields['362'][0]) {
-          const sub = parseMrcSubfields(fields['362'][0]);
-          volumen_numero = cleanPunctuation(sub['a']?.[0]);
-        }
-
-        let existencias: string | undefined = undefined;
-        if (fields['866']) {
-          const extList: string[] = [];
-          for (const val of fields['866']) {
-            const sub = parseMrcSubfields(val);
-            const rawVal = cleanPunctuation(sub['a']?.[0]) || cleanPunctuation(sub['_raw']?.[0]);
-            if (rawVal) {
-              extList.push(rawVal);
-            }
-          }
-          if (extList.length > 0) {
-            existencias = extList.join('; ');
-          }
-        }
-
-        let escala: string | undefined = undefined;
-        let proyeccion: string | undefined = undefined;
-        let coordenadas: string | undefined = undefined;
-        if (fields['255'] && fields['255'][0]) {
-          const sub = parseMrcSubfields(fields['255'][0]);
-          escala = cleanPunctuation(sub['a']?.[0]);
-          proyeccion = cleanPunctuation(sub['b']?.[0]);
-          coordenadas = cleanPunctuation(sub['c']?.[0]);
-        }
-
-        // Analizar soporte / GMD
-        let soporte_fisico: string | undefined = undefined;
-        if (gmd) {
-          soporte_fisico = gmd.replace(/[\[\]]/g, '').trim();
-        } else if (fields['338'] && fields['338'][0]) {
-          const sub = parseMrcSubfields(fields['338'][0]);
-          soporte_fisico = cleanPunctuation(sub['a']?.[0]);
-        } else if (fields['300'] && fields['300'][0]) {
-          const sub = parseMrcSubfields(fields['300'][0]);
-          if (sub['e']?.[0]) {
-            soporte_fisico = cleanPunctuation(sub['e']?.[0]);
-          }
-        }
-
-        let color: string | undefined = undefined;
-        if (fields['300'] && fields['300'][0]) {
-          const sub = parseMrcSubfields(fields['300'][0]);
-          const details = cleanPunctuation(sub['b']?.[0]);
-          if (details && (details.toLowerCase().includes('col') || details.toLowerCase().includes('b/n') || details.toLowerCase().includes('color') || details.toLowerCase().includes('negro'))) {
-            color = details;
-          }
-        }
-
-        let formato_audio: string | undefined = undefined;
-        let duracion: string | undefined = undefined;
-        let detalles_reproduccion: string | undefined = undefined;
-        if (tipo_material === 'Audio') {
-          if (fields['300'] && fields['300'][0]) {
-            const sub = parseMrcSubfields(fields['300'][0]);
-            formato_audio = cleanPunctuation(sub['a']?.[0]);
-            detalles_reproduccion = cleanPunctuation(sub['b']?.[0]);
-          }
-          if (fields['306'] && fields['306'][0]) {
-            duracion = cleanPunctuation(fields['306'][0]);
-          } else if (fields['300'] && fields['300'][0]) {
-            const aVal = parseMrcSubfields(fields['300'][0])['a']?.[0];
-            const match = aVal?.match(/\(([^)]+)\)/);
-            if (match) {
-              duracion = match[1];
-            }
-          }
-        }
-
-        let instrumentacion: string | undefined = undefined;
-        let clave_tono: string | undefined = undefined;
-        if (tipo_material === 'Partituras') {
-          if (fields['240'] && fields['240'][0]) {
-            const sub = parseMrcSubfields(fields['240'][0]);
-            instrumentacion = cleanPunctuation(sub['m']?.[0]);
-            clave_tono = cleanPunctuation(sub['r']?.[0]);
-          }
-          if (!instrumentacion && fields['382'] && fields['382'][0]) {
-            const sub = parseMrcSubfields(fields['382'][0]);
-            instrumentacion = cleanPunctuation(sub['a']?.[0]);
-          }
-        }
-
-        let formato_video: string | undefined = undefined;
-        let sistema_grabacion: string | undefined = undefined;
-        if (tipo_material === 'Video') {
-          if (fields['300'] && fields['300'][0]) {
-            const sub = parseMrcSubfields(fields['300'][0]);
-            formato_video = cleanPunctuation(sub['a']?.[0]);
-            sistema_grabacion = cleanPunctuation(sub['b']?.[0]);
-          }
-          if (fields['306'] && fields['306'][0]) {
-            duracion = cleanPunctuation(fields['306'][0]);
-          } else if (fields['300'] && fields['300'][0]) {
-            const aVal = parseMrcSubfields(fields['300'][0])['a']?.[0];
-            const match = aVal?.match(/\(([^)]+)\)/);
-            if (match) {
-              duracion = match[1];
-            }
-          }
-        }
-
-        let descripcion_objeto: string | undefined = undefined;
-        let dimensiones_3d: string | undefined = undefined;
-        if (tipo_material === 'Objetos') {
-          if (fields['300'] && fields['300'][0]) {
-            const sub = parseMrcSubfields(fields['300'][0]);
-            descripcion_objeto = cleanPunctuation(sub['a']?.[0]) || cleanPunctuation(sub['b']?.[0]);
-            dimensiones_3d = cleanPunctuation(sub['c']?.[0]);
-          }
-        }
-        
-        // Notas (rango 500-599, específicamente 500, 504, 520)
-        const notasList: string[] = [];
-        const noteTags = ['500', '504', '520'];
-        for (const tag of noteTags) {
-          if (fields[tag]) {
-            for (const val of fields[tag]) {
-              const sub = parseMrcSubfields(val);
-              const subfieldValues = Object.entries(sub)
-                .filter(([k]) => k !== '_raw')
-                .map(([_, v]) => cleanPunctuation(v?.[0]))
-                .filter(Boolean) as string[];
-              
-              const parsedNote = subfieldValues.length > 0 ? subfieldValues.join(' ') : (cleanPunctuation(sub['_raw']?.[0]) || '');
-              if (parsedNote) {
-                notasList.push(parsedNote);
-              }
-            }
-          }
-        }
-
-        // Contenidos (MARC 505)
-        const contenidoList: string[] = [];
-        if (fields['505']) {
-          for (const val of fields['505']) {
+        const notas: string[] = [];
+        for (const tag of ['500', '504', '520']) {
+          for (const val of fields[tag] || []) {
             const sub = parseMrcSubfields(val);
             const subfieldValues = Object.entries(sub)
               .filter(([k]) => k !== '_raw')
-              .map(([_, v]) => cleanPunctuation(v?.[0]))
+              .map(([, v]) => cleanPunctuation(v?.[0]))
               .filter(Boolean) as string[];
-            
-            const parsedContent = subfieldValues.length > 0 ? subfieldValues.join(' ; ') : (cleanPunctuation(sub['_raw']?.[0]) || '');
-            if (parsedContent) {
-              contenidoList.push(parsedContent);
-            }
-          }
-        }
-        
-        // Temas / Descriptores (MARC 650, 600, 610, 651)
-        const temasList: string[] = [];
-        const subjectTags = ['650', '600', '610', '651'];
-        for (const tag of subjectTags) {
-          if (fields[tag]) {
-            for (const val of fields[tag]) {
-              const sub = parseMrcSubfields(val);
-              const name = sub['a']?.[0];
-              if (name) {
-                temasList.push(name.toUpperCase());
-              }
-            }
+            const parsedNote = subfieldValues.length > 0
+              ? subfieldValues.join(' ')
+              : (cleanPunctuation(sub['_raw']?.[0]) || '');
+            if (parsedNote) notas.push(parsedNote);
           }
         }
 
-        // URL / Recurso Electrónico (MARC 856)
-        let url_recurso: string | undefined = undefined;
-        if (fields['856'] && fields['856'][0]) {
-          const sub = parseMrcSubfields(fields['856'][0]);
-          if (sub['u']?.[0]) {
-            url_recurso = sub['u'][0].trim();
-          } else {
-            const rawVal = sub['_raw']?.[0] || fields['856'][0];
-            const urlMatch = rawVal.match(/https?:\/\/[^\s^]+/);
-            if (urlMatch) {
-              url_recurso = urlMatch[0];
-            }
-          }
+        const contenido: string[] = [];
+        for (const val of fields['505'] || []) {
+          const sub = parseMrcSubfields(val);
+          const subfieldValues = Object.entries(sub)
+            .filter(([k]) => k !== '_raw')
+            .map(([, v]) => cleanPunctuation(v?.[0]))
+            .filter(Boolean) as string[];
+          const parsedContent = subfieldValues.length > 0
+            ? subfieldValues.join(' ; ')
+            : (cleanPunctuation(sub['_raw']?.[0]) || '');
+          if (parsedContent) contenido.push(parsedContent);
         }
-        
-        // Mapeo de inventario y existencias (952 específico de Koha o respaldo estándar 852)
-        const ejemplares: Ejemplar[] = [];
-        if (fields['952'] && fields['952'].length > 0) {
+
+        let ejemplares: Ejemplar[] = [];
+        if (fields['952']?.length) {
           for (const rawField of fields['952']) {
             const subs = parseMrcSubfields(rawField);
-            const inventario = subs['p']?.[0]?.trim();
-            const signatura = subs['o']?.[0]?.trim();
-            const ubicacionSub = subs['c']?.[0]?.trim();
-            
-            if (inventario) {
-              let finalInventario = inventario;
-              if (/^\d+$/.test(finalInventario)) {
-                const num = parseInt(finalInventario, 10);
-                finalInventario = String(num).padStart(4, '0');
-              }
-              
-              const parts: string[] = [];
-              if (ubicacionSub) parts.push(cleanPunctuation(ubicacionSub) || '');
-              if (signatura) parts.push(cleanPunctuation(signatura) || '');
-              const ubicacion = parts.filter(Boolean).join(' - ').trim();
-              
-              ejemplares.push({
-                inventario: finalInventario,
-                estado: EstadoRecurso.DISPONIBLE,
-                ubicacion: ubicacion || undefined
-              });
-            }
+            const inventario = normalizeInventarioCode(subs['p']?.[0]);
+            if (!inventario) continue;
+            const ubicacion = [cleanPunctuation(subs['c']?.[0]), cleanPunctuation(subs['o']?.[0])]
+              .filter(Boolean)
+              .join(' - ')
+              .trim();
+            ejemplares.push({
+              inventario,
+              estado: EstadoRecurso.DISPONIBLE,
+              ubicacion: ubicacion || undefined
+            });
           }
         }
-        
-        // Respaldo al estándar 852 o 859 (Aguapey)
-        if (ejemplares.length === 0 && fields['859'] && fields['859'].length > 0) {
-          for (const rawField of fields['859']) {
-            const subs = parseMrcSubfields(rawField);
-            const inventario = subs['a']?.[0]?.trim();
-            const signatureLocation = cleanPunctuation(subs['l']?.[0]);
-            const signatureClass = cleanPunctuation(subs['m']?.[0]);
-            const signatureAuthor = cleanPunctuation(subs['n']?.[0]);
-            const signatureVolume = cleanPunctuation(subs['c']?.[0]);
-            
-            if (inventario) {
-              let finalInventario = inventario;
-              if (/^\d+$/.test(finalInventario)) {
-                const num = parseInt(finalInventario, 10);
-                finalInventario = String(num).padStart(4, '0');
-              }
-              
-              const parts: string[] = [];
-              if (signatureLocation) parts.push(signatureLocation);
-              if (signatureClass) parts.push(signatureClass);
-              if (signatureAuthor) parts.push(signatureAuthor);
-              if (signatureVolume) parts.push(signatureVolume);
-              const ubicacion = parts.join(' ').trim();
-              
-              ejemplares.push({
-                inventario: finalInventario,
-                estado: EstadoRecurso.DISPONIBLE,
-                ubicacion: ubicacion || undefined
-              });
-            }
-          }
-        } else if (ejemplares.length === 0 && fields['852'] && fields['852'].length > 0) {
+
+        if (ejemplares.length === 0 && fields['859']?.length) {
+          ejemplares = parseAguapey859Ejemplares(fields['859'], parseMrcSubfields, false);
+        } else if (ejemplares.length === 0 && fields['852']?.length) {
           for (const rawField of fields['852']) {
             const subs = parseMrcSubfields(rawField);
-            const inventario = subs['p']?.[0]?.trim() || subs['j']?.[0]?.trim();
-            const callNumber = [subs['h']?.[0]?.trim(), subs['i']?.[0]?.trim()].filter(Boolean).map(x => cleanPunctuation(x)).filter(Boolean).join(' ');
-            const ubicacionSub = subs['c']?.[0]?.trim();
-            
-            if (inventario) {
-              let finalInventario = inventario;
-              if (/^\d+$/.test(finalInventario)) {
-                const num = parseInt(finalInventario, 10);
-                finalInventario = String(num).padStart(4, '0');
-              }
-              
-              const parts: string[] = [];
-              if (ubicacionSub) parts.push(cleanPunctuation(ubicacionSub) || '');
-              if (callNumber) parts.push(callNumber);
-              const ubicacion = parts.filter(Boolean).join(' - ').trim();
-              
-              ejemplares.push({
-                inventario: finalInventario,
-                estado: EstadoRecurso.DISPONIBLE,
-                ubicacion: ubicacion || undefined
-              });
-            }
+            const inventario = normalizeInventarioCode(subs['p']?.[0] || subs['j']?.[0]);
+            if (!inventario) continue;
+            const callNumber = [subs['h']?.[0]?.trim(), subs['i']?.[0]?.trim()]
+              .filter(Boolean)
+              .map(x => cleanPunctuation(x))
+              .filter(Boolean)
+              .join(' ');
+            const ubicacion = [cleanPunctuation(subs['c']?.[0]), callNumber]
+              .filter(Boolean)
+              .join(' - ')
+              .trim();
+            ejemplares.push({
+              inventario,
+              estado: EstadoRecurso.DISPONIBLE,
+              ubicacion: ubicacion || undefined
+            });
           }
         }
-        
+
         if (ejemplares.length === 0) {
-          errors.push(`Registro #${recordsCount} ("${titulo}"): No se detectaron ejemplares asociados (etiquetas 952 u 852 ausentes o incompletas).`);
+          errors.push(
+            `Registro #${index} ("${titulo}"): No se detectaron ejemplares asociados (etiquetas 952 u 852 ausentes o incompletas).`
+          );
         }
-        
-        const nuevoRecurso: Omit<Recurso, 'id'> = {
+
+        const physicalMedia = extractPhysicalAndMediaDetails(fields, tipo_material, gmd, parseMrcSubfields);
+        const common = extractCommonMarcFields(fields, parseMrcSubfields, false);
+
+        recordsToImport.push({
           tipo_material,
           titulo,
           mencion_responsabilidad,
           variante_titulo,
-          titulo_uniforme,
+          titulo_uniforme: common.titulo_uniforme,
           titulo_clave,
           responsabilidad_principal,
           responsabilidad_secundaria,
           lugar_publicacion,
           editor,
           fecha,
-          edicion,
-          extension: paginas,
-          otros_detalles_fisicos,
-          dimensiones,
-          material_complementario,
-          coleccion: coleccionesList,
-          numero_normalizado: [...isbnList, ...issnList],
-          frecuencia,
-          volumen_numero,
-          existencias,
-          escala,
-          proyeccion,
-          coordenadas,
-          soporte_fisico,
-          color,
-          formato_audio,
-          duracion,
-          detalles_reproduccion,
-          instrumentacion,
-          clave_tono,
-          formato_video,
-          sistema_grabacion,
-          descripcion_objeto,
-          dimensiones_3d,
-          notas: notasList,
-          contenido: contenidoList,
-          temas: Array.from(new Set(temasList)),
-          url_recurso,
+          edicion: common.edicion,
+          ...physicalMedia,
+          coleccion: common.coleccion,
+          numero_normalizado: common.numero_normalizado,
+          frecuencia: common.frecuencia,
+          volumen_numero: common.volumen_numero,
+          existencias: common.existencias,
+          escala: common.escala,
+          proyeccion: common.proyeccion,
+          coordenadas: common.coordenadas,
+          notas,
+          contenido,
+          temas: common.temas,
+          url_recurso: common.url_recurso,
           ejemplares
-        };
-        
-        recordsToImport.push(nuevoRecurso);
-        
+        });
       } catch (err: any) {
-        errors.push(`Error al decodificar registro #${recordsCount}: ${err.message || err}`);
-        console.error(`Error decoding record #${recordsCount}:`, err);
+        errors.push(`Error al decodificar registro #${index}: ${err.message || err}`);
+        console.error(`Error decoding record #${index}:`, err);
       }
     }
-    
-    // 3. Importación por lotes en el localStorage del sistema con devolución de llamada onProgress
-    const totalRecordsToImport = recordsToImport.length;
-    for (let i = 0; i < totalRecordsToImport; i++) {
-      try {
-        await dbService.crearRecurso(recordsToImport[i]);
-        importedCount++;
-        
-        if (onProgress && i % 5 === 0) {
-          onProgress(i + 1, totalRecordsToImport);
-        }
-      } catch (e: any) {
-        errors.push(`Error al guardar en base de datos el registro #${i + 1} ("${recordsToImport[i].titulo}"): ${e.message || e}`);
-        console.error("Failed to insert book to localStorage db:", e);
-      }
-    }
-    
+
+    const created = await dbService.crearRecursosMasivo(recordsToImport);
     if (onProgress) {
-      onProgress(totalRecordsToImport, totalRecordsToImport);
+      onProgress(created.length, recordsToImport.length);
     }
-    
+
     return {
-      recordsImported: importedCount,
-      recordsSkippedOrError: recordsCount - importedCount,
+      recordsImported: created.length,
+      recordsSkippedOrError: recordsCount - created.length,
       totalRecordsFound: recordsCount,
       errors
     };

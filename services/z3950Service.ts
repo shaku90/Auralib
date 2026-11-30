@@ -10,6 +10,9 @@ import {
 import { dbService } from './dbService';
 import { cleanPunctuation, esAutorDuplicado } from '../utils/textUtils';
 import {
+  cleanMarcDimensiones,
+  cleanMarcMaterialComplementario,
+  cleanMarcOtrosDetallesFisicos,
   detectMarcMaterialType,
   formatMarcCorporate,
   formatMarcMeeting,
@@ -316,9 +319,9 @@ export const z3950Service = {
     // 6. Edición (250) y Descripción Física (300)
     const edicion = cleanPunctuation(getFirstSubfield(record, '250', 'a'));
     const extension = cleanPunctuation(f300?.['a']?.[0]);
-    const otros_detalles_fisicos = cleanPunctuation(f300?.['b']?.[0]);
-    const dimensiones = cleanPunctuation(f300?.['c']?.[0]);
-    const material_complementario = cleanPunctuation(f300?.['e']?.[0]);
+    const otros_detalles_fisicos = cleanMarcOtrosDetallesFisicos(f300?.['b']?.[0]);
+    const dimensiones = cleanMarcDimensiones(f300?.['c']?.[0]);
+    const material_complementario = cleanMarcMaterialComplementario(f300?.['e']?.[0]);
 
     // 7. Serie / Colección (490 o 440)
     const coleccion: string[] = [];

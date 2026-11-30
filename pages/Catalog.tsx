@@ -1484,7 +1484,7 @@ const Catalog: React.FC<CatalogProps> = ({ initialStep = 'list' }) => {
                                             {((l.numero_normalizado && l.numero_normalizado.filter(Boolean).length > 0) || (l.numero_nomalizado && l.numero_nomalizado.filter(Boolean).length > 0) || ((l as any).isbn && (Array.isArray((l as any).isbn) ? (l as any).isbn.filter(Boolean).length > 0 : (l as any).isbn)) || ((l as any).issn && (Array.isArray((l as any).issn) ? (l as any).issn.filter(Boolean).length > 0 : (l as any).issn))) && (
                                                 <div>
                                                     <span className="text-gray-400 block font-semibold uppercase tracking-wider text-[10px]">Número normalizado</span>
-                                                    <span className="font-mono text-gray-800 font-medium whitespace-pre-wrap block">
+                                                    <span className="font-medium text-gray-800">
                                                         {l.numero_normalizado && l.numero_normalizado.filter(Boolean).length > 0 
                                                             ? l.numero_normalizado.filter(Boolean).join(', ') 
                                                             : l.numero_nomalizado && l.numero_nomalizado.filter(Boolean).length > 0

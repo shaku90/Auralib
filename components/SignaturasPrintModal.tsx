@@ -268,7 +268,7 @@ export const SignaturasPrintModal: React.FC<SignaturasPrintModalProps> = ({
                     <span className="text-3xl mb-2">🏷️</span>
                     <p>Ninguna etiqueta activa con ubicación para imprimir.</p>
                     <p className="text-xs mt-1">
-                      Activá o completá alguna signatura desde el panel izquierdo.
+                      Activa o completa alguna signatura desde el panel izquierdo.
                     </p>
                   </div>
                 ) : (

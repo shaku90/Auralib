@@ -87,6 +87,49 @@ export function formatMarcMeeting(input: MarcMeetingInput): string | undefined {
   return fullName;
 }
 
+/**
+ * Limpia el subcampo 300 $b (Otros detalles físicos) removiendo separadores ISBD
+ * y asegurando que termine en punto (ej. "fot. byn ;" -> "fot. byn.").
+ */
+export function cleanMarcOtrosDetallesFisicos(str?: string): string | undefined {
+  if (!str) return undefined;
+  const cleaned = str
+    .trim()
+    .replace(/^[\s\/\,;:._+\-]+/, '')
+    .replace(/[\s\/\,;:_+\-]+$/, '')
+    .trim();
+  if (!cleaned) return undefined;
+  return cleaned.endsWith('.') ? cleaned : `${cleaned}.`;
+}
+
+/**
+ * Limpia el subcampo 300 $c (Dimensiones) evitando que se cuele el signo "+"
+ * que introduce al material complementario ($e) en MARC 21.
+ */
+export function cleanMarcDimensiones(str?: string): string | undefined {
+  if (!str) return undefined;
+  const cleaned = str
+    .trim()
+    .replace(/^[\s\/\,;:._+\-]+/, '')
+    .replace(/[\s+]+$/, '')
+    .trim();
+  return cleanPunctuation(cleaned);
+}
+
+/**
+ * Limpia el subcampo 300 $e (Material complementario) removiendo puntuación final
+ * incluido el punto de cierre del campo 300 (ej. "1 CD-ROM." -> "1 CD-ROM").
+ */
+export function cleanMarcMaterialComplementario(str?: string): string | undefined {
+  if (!str) return undefined;
+  const cleaned = str
+    .trim()
+    .replace(/^[\s\/\,;:._+\-]+/, '')
+    .replace(/[\s\/\,;:._+\-]+$/, '')
+    .trim();
+  return cleaned || undefined;
+}
+
 const includesAny = (source: string, keywords: string[]): boolean =>
   keywords.some(kw => source.includes(kw));
 
