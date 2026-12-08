@@ -4,7 +4,7 @@
 
 ---
 
-## 📌 Propósito
+## Propósito
 
 El objetivo principal de **Auralib** es simplificar la labor cotidiana del bibliotecario mediante una interfaz clara, rápida y sin distracciones. Permite automatizar la circulación de material, llevar un registro detallado de inventario y generar diagnósticos estadísticos del catálogo en tiempo real. No se trata de un OPAC de consulta para usuarios, sino de un software especializado, desarrollado por y para bibliotecarios.
 
@@ -14,34 +14,19 @@ El objetivo principal de **Auralib** es simplificar la labor cotidiana del bibli
 
 - **Inicio:** panel general con métricas de recursos, ejemplares, préstamos y usuarios.
 - **Circulación:** registro ágil de préstamos, devoluciones y seguimiento de morosos.
-- **Catálogo:** gestión de recursos, ejemplares, inventario, estados y metadatos bibliográficos.
-- **Usuarios:** registro de socios, datos de contacto, estados activos/baja y historial de préstamos.
+- **Catálogo:** gestión de recursos, ejemplares, inventario, estados, metadatos bibliográficos, impresión de signaturas topográficas y catalogación por copia mediante el protocolo Z39.50 para buscar e importar registros bibliográficos directamente desde otras bibliotecas.
+- **Usuarios:** registro de socios, datos de contacto, estados activos/baja e historial de préstamos.
 - **Estadísticas:** indicadores de circulación y uso del sistema.
-- **Importación, respaldos y configuración:** carga masiva desde CSV, migración desde Aguapey/Koha, backups JSON y ajustes básicos del sistema.
+- **Importación, respaldos y configuración:** carga masiva desde CSV, migración desde Aguapey/Koha (ISO 2709 / MRC), exportación MARC XML, configuración de servidores Z39.50, backups JSON (manuales y automáticos) y ajustes del sistema.
 
 ---
 
 ## 🛠️ Tecnologías utilizadas
 
-- **Frontend:** React 18, TypeScript, Tailwind CSS.
-- **Iconos:** Lucide React.
-- **Empaquetador & Servidor:** Vite.
-- **Compatibilidad Desktop:** Preparado para distribución mediante Electron.
-
----
-
-## 🚀 Instalación y ejecución local
-
-Requisitos: Node.js 18+ y npm o yarn.
-
-```bash
-git clone <URL_DEL_REPOSITORIO>
-cd auralib
-npm install
-npm run dev
-```
-
-La app quedará disponible en `http://localhost:3000`.
+- **Frontend:** React 19, TypeScript, Tailwind CSS.
+- **Aplicación de escritorio:** Electron (empaquetado para Windows y Linux).
+- **Empaquetador:** Vite.
+- **Estándares bibliotecológicos:** MARC21 / ISO 2709, MARC XML, Z39.50 y CSV.
 
 ---
 
