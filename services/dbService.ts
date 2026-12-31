@@ -144,21 +144,39 @@ const initializeStorage = async (): Promise<void> => {
       } catch {
         console.warn('Datos en disco no válidos, se procederá a restaurar estructura inicial.');
       }
-    } else if (typeof localStorage !== 'undefined') {
-      // Migración única automática si el usuario tenía datos previos en localStorage de Tauri
-      const legacyRecursos = localStorage.getItem(LEGACY_LOCALSTORAGE_KEYS.recursos);
-      if (legacyRecursos !== null) {
-        try {
-          JSON.parse(legacyRecursos);
+    } else {
+      // 1. Migración automática desde Auralib 1.3.0 (Electron LevelDB en Roaming/Auralib/Local Storage/leveldb)
+      try {
+        const electronData = await desktopBridge.dbMigrateFromElectron();
+        if (electronData && electronData.recursos) {
           for (const col of ALL_COLLECTIONS) {
-            const legacyVal = localStorage.getItem(LEGACY_LOCALSTORAGE_KEYS[col]);
-            if (legacyVal !== null) {
-              await writeRaw(col, legacyVal);
+            if (col in electronData) {
+              memoryCache.set(col, electronData[col]);
             }
           }
+          console.info('[Auralib] Datos migrados automáticamente desde Auralib 1.3.0 (Electron).');
           return;
-        } catch {
-          console.warn('Datos previos de localStorage no válidos, se cargará estructura inicial.');
+        }
+      } catch (err) {
+        console.warn('No se pudieron migrar datos previos de Electron:', err);
+      }
+
+      // 2. Migración automática si el usuario tenía datos previos en localStorage de WebView2/Tauri
+      if (typeof localStorage !== 'undefined') {
+        const legacyRecursos = localStorage.getItem(LEGACY_LOCALSTORAGE_KEYS.recursos);
+        if (legacyRecursos !== null) {
+          try {
+            JSON.parse(legacyRecursos);
+            for (const col of ALL_COLLECTIONS) {
+              const legacyVal = localStorage.getItem(LEGACY_LOCALSTORAGE_KEYS[col]);
+              if (legacyVal !== null) {
+                await writeRaw(col, legacyVal);
+              }
+            }
+            return;
+          } catch {
+            console.warn('Datos previos de localStorage no válidos, se cargará estructura inicial.');
+          }
         }
       }
     }

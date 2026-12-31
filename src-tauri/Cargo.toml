@@ -17,6 +17,7 @@ base64 = "0.22"
 rfd = "0.15"
 open = "5"
 unicode-normalization = "0.1"
+rusty-leveldb = "3"
 
 [profile.release]
 panic = "abort"

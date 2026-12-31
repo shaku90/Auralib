@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod electron_migration;
 mod z3950;
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
@@ -351,6 +352,41 @@ async fn db_read_all(
     .map_err(|e| format!("Error interno al leer datos: {e}"))?
 }
 
+fn write_collection_atomic(
+    app: &tauri::AppHandle,
+    collection: &str,
+    content: &str,
+) -> Result<(), String> {
+    let target_path = resolve_collection_path(app, collection)?;
+    let tmp_path = target_path.with_extension("json.tmp");
+    {
+        let mut file = fs::File::create(&tmp_path)
+            .map_err(|e| format!("No se pudo crear archivo temporal para {collection}: {e}"))?;
+        file.write_all(content.as_bytes())
+            .map_err(|e| format!("No se pudo escribir en {collection}: {e}"))?;
+        file.sync_all()
+            .map_err(|e| format!("No se pudo sincronizar disco para {collection}: {e}"))?;
+    }
+
+    let mut last_err = None;
+    for attempt in 0..4 {
+        match fs::rename(&tmp_path, &target_path) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 3 {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+            }
+        }
+    }
+    let _ = fs::remove_file(&tmp_path);
+    Err(format!(
+        "No se pudo guardar {collection}.json: {}",
+        last_err.map(|e| e.to_string()).unwrap_or_default()
+    ))
+}
+
 #[tauri::command]
 async fn db_write_collection(
     app: tauri::AppHandle,
@@ -363,37 +399,51 @@ async fn db_write_collection(
         let _guard = mutex
             .lock()
             .map_err(|_| "Error de bloqueo al escribir la base de datos".to_string())?;
-        let target_path = resolve_collection_path(&app, &collection)?;
-        let tmp_path = target_path.with_extension("json.tmp");
-        {
-            let mut file = fs::File::create(&tmp_path)
-                .map_err(|e| format!("No se pudo crear archivo temporal para {collection}: {e}"))?;
-            file.write_all(content.as_bytes())
-                .map_err(|e| format!("No se pudo escribir en {collection}: {e}"))?;
-            file.sync_all()
-                .map_err(|e| format!("No se pudo sincronizar disco para {collection}: {e}"))?;
-        }
-
-        let mut last_err = None;
-        for attempt in 0..4 {
-            match fs::rename(&tmp_path, &target_path) {
-                Ok(()) => return Ok(()),
-                Err(e) => {
-                    last_err = Some(e);
-                    if attempt < 3 {
-                        std::thread::sleep(Duration::from_millis(15));
-                    }
-                }
-            }
-        }
-        let _ = fs::remove_file(&tmp_path);
-        Err(format!(
-            "No se pudo guardar {collection}.json: {}",
-            last_err.map(|e| e.to_string()).unwrap_or_default()
-        ))
+        write_collection_atomic(&app, &collection, &content)
     })
     .await
     .map_err(|e| format!("Error interno al guardar datos: {e}"))?
+}
+
+#[tauri::command]
+async fn db_migrate_from_electron(
+    app: tauri::AppHandle,
+    lock: tauri::State<'_, DbLock>,
+) -> Result<Option<HashMap<String, String>>, String> {
+    let mutex = Arc::clone(&lock.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = mutex
+            .lock()
+            .map_err(|_| "Error de bloqueo al migrar datos de Electron".to_string())?;
+
+        // Si ya existe recursos.json en Tauri, nunca sobrescribir
+        let recursos_path = resolve_collection_path(&app, "recursos")?;
+        if recursos_path.is_file() {
+            return Ok(None);
+        }
+
+        for candidate in electron_migration::candidate_electron_leveldb_dirs(&app) {
+            if !candidate.is_dir() {
+                continue;
+            }
+            match electron_migration::read_electron_leveldb(&candidate) {
+                Ok(Some(migrated)) => {
+                    for (col, content) in &migrated {
+                        if DB_COLLECTIONS.contains(&col.as_str()) {
+                            write_collection_atomic(&app, col, content)?;
+                        }
+                    }
+                    return Ok(Some(migrated));
+                }
+                Ok(None) => continue,
+                Err(_) => continue,
+            }
+        }
+
+        Ok(None)
+    })
+    .await
+    .map_err(|e| format!("Error interno al migrar datos de Electron: {e}"))?
 }
 
 #[tauri::command]
@@ -425,6 +475,7 @@ fn main() {
             db_read_all,
             db_write_collection,
             db_delete_collection,
+            db_migrate_from_electron,
             select_directory,
             open_external_url,
             get_user_photo,

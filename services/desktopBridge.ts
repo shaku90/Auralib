@@ -36,6 +36,11 @@ export const desktopBridge = {
     await invoke<void>('db_delete_collection', { collection });
   },
 
+  async dbMigrateFromElectron(): Promise<Record<string, string> | null> {
+    if (!this.isDesktop()) return null;
+    return await invoke<Record<string, string> | null>('db_migrate_from_electron');
+  },
+
   async selectDirectory(): Promise<string | null> {
     if (!this.isDesktop()) return null;
     return await invoke<string | null>('select_directory');
