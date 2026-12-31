@@ -8,6 +8,7 @@ import {
   Z3950TestResult,
 } from '../types';
 import { dbService } from './dbService';
+import { desktopBridge } from './desktopBridge';
 import { cleanPunctuation, esAutorDuplicado } from '../utils/textUtils';
 import {
   cleanMarcDimensiones,
@@ -86,31 +87,9 @@ function getFirstSubfield(
   return undefined;
 }
 
-async function postZ3950Bridge<T>(
-  endpoint: string,
-  payload: unknown,
-  buildFallback: (error: string) => T,
-  defaultErrorMessage: string
-): Promise<T> {
-  try {
-    const response = await fetch(endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    const contentType = response.headers.get('content-type') || '';
-    if (!contentType.includes('application/json')) {
-      return buildFallback('El servicio puente Z39.50 no está disponible en este entorno.');
-    }
-    return await response.json();
-  } catch (err: any) {
-    return buildFallback(err?.message || defaultErrorMessage);
-  }
-}
-
 export const z3950Service = {
   isDesktopAvailable: (): boolean => {
-    return typeof window !== 'undefined' && Boolean((window as any).electronAPI?.invoke);
+    return desktopBridge.isDesktop();
   },
 
   getServers: async (): Promise<Z3950ServerConfig[]> => {
@@ -139,16 +118,14 @@ export const z3950Service = {
   },
 
   testConnection: async (server: Z3950ServerConfig): Promise<Z3950TestResult> => {
-    if (z3950Service.isDesktopAvailable()) {
-      return await (window as any).electronAPI.invoke('z3950-test-connection', server);
+    if (!z3950Service.isDesktopAvailable()) {
+      return {
+        success: false,
+        latencyMs: 0,
+        error: 'El protocolo Z39.50 requiere ejecutar Auralib como aplicación de escritorio.',
+      };
     }
-
-    return postZ3950Bridge<Z3950TestResult>(
-      '/api/z3950/test',
-      server,
-      error => ({ success: false, latencyMs: 0, error }),
-      'No se pudo conectar con el servidor Z39.50 desde el navegador.'
-    );
+    return await desktopBridge.z3950TestConnection(server);
   },
 
   search: async (params: {
@@ -158,24 +135,18 @@ export const z3950Service = {
     start?: number;
     count?: number;
   }): Promise<Z3950SearchResult> => {
-    if (z3950Service.isDesktopAvailable()) {
-      return await (window as any).electronAPI.invoke('z3950-search', params);
-    }
-
-    return postZ3950Bridge<Z3950SearchResult>(
-      '/api/z3950/search',
-      params,
-      error => ({
+    if (!z3950Service.isDesktopAvailable()) {
+      return {
         success: false,
         totalCount: 0,
         returnedCount: 0,
         start: params.start || 1,
         records: [],
         latencyMs: 0,
-        error,
-      }),
-      'No se pudo realizar la búsqueda Z39.50 desde el navegador.'
-    );
+        error: 'El protocolo Z39.50 requiere ejecutar Auralib como aplicación de escritorio.',
+      };
+    }
+    return await desktopBridge.z3950Search(params);
   },
 
   /**

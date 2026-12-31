@@ -1,9 +1,8 @@
 {
-  "name": "auralib",
-  "desktopName": "com.auralib.app.desktop",
+  "name": "auralib-tauri",
   "private": true,
-  "version": "1.3.0",
-  "description": "Sistema de Gestión Bibliotecaria",
+  "version": "1.4.0",
+  "description": "Sistema de Gestión Bibliotecaria (Tauri + Rust + React)",
   "homepage": "https://github.com/shaku90/Auralib",
   "license": "GPL-3.0",
   "author": {
@@ -11,62 +10,34 @@
     "email": "facundo.belascoain@gmail.com"
   },
   "type": "module",
-  "main": "dist-electron/main.js",
   "scripts": {
     "dev": "vite",
-    "build": "vite build && npx esbuild electron/main.ts --bundle --platform=node --format=esm --outfile=dist-electron/main.js --external:electron && npx esbuild electron/preload.ts --bundle --platform=node --format=cjs --outfile=dist-electron/preload.js --external:electron",
-    "build:app": "npm run build && electron-builder",
+    "build": "vite build",
     "preview": "vite preview",
-    "lint": "tsc --noEmit"
-  },
-  "build": {
-    "appId": "com.auralib.app",
-    "productName": "Auralib",
-    "directories": {
-      "output": "release",
-      "buildResources": "assets"
-    },
-    "files": [
-      "dist/**/*",
-      "!dist/assets/aistudio/**/*",
-      "dist-electron/**/*",
-      "assets/**/*"
-    ],
-    "win": {
-      "target": [
-        "nsis",
-        "appx"
-      ],
-      "icon": "assets/icon.ico"
-    },
-    "appx": {
-      "applicationId": "Auralib",
-      "identityName": "FacundoBelascoainKirby.Auralib",
-      "publisher": "CN=4442A6E3-716D-4772-BC99-7D809313A1F3",
-      "publisherDisplayName": "Facundo Belascoain Kirby",
-      "backgroundColor": "#1e1b4b"
-    },
-    "linux": {
-      "target": "deb",
-      "icon": "assets/icon.png",
-      "category": "Education",
-      "maintainer": "Facundo Belascoain Kirby <facundo.belascoain@gmail.com>"
-    }
+    "lint": "tsc --noEmit",
+    "tauri": "tauri",
+    "tauri:dev": "tauri dev",
+    "tauri:build": "tauri build",
+    "tauri:build:msix": "tauri build --bundles nsis && node scripts/build-msix.mjs",
+    "msix:pack": "node scripts/build-msix.mjs",
+    "tauri:build:deb": "tauri build --bundles deb"
   },
   "dependencies": {
-    "marcjs": "^3.0.2",
+    "@fontsource/inter": "^6.0.2",
+    "@tauri-apps/api": "^2.2.0",
     "papaparse": "^5.5.3",
     "react": "^19.2.0",
     "react-dom": "^19.2.0"
   },
   "devDependencies": {
-    "@tailwindcss/vite": "^4.3.3",
+    "@tailwindcss/vite": "^4.1.0",
+    "@tauri-apps/cli": "^2.2.0",
     "@types/node": "^22.14.0",
     "@types/papaparse": "^5.5.2",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
     "@vitejs/plugin-react": "^5.0.0",
-    "electron": "^42.3.3",
-    "electron-builder": "^26.15.2",
-    "tailwindcss": "^4.3.3",
+    "tailwindcss": "^4.1.0",
     "typescript": "~5.8.2",
     "vite": "^6.2.0"
   }

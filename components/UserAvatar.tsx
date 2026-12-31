@@ -1,9 +1,12 @@
 import React, { useEffect, useState } from 'react';
+import { dbService } from '../services/dbService';
+import { desktopBridge } from '../services/desktopBridge';
 
 interface UserAvatarProps {
   dni: string;
   className?: string;
   fallbackSize?: string;
+  fallbackClassName?: string;
   nombre?: string;
   apellido?: string;
 }
@@ -12,6 +15,7 @@ export const UserAvatar: React.FC<UserAvatarProps> = ({
   dni, 
   className = "w-10 h-10", 
   fallbackSize = "text-sm",
+  fallbackClassName = "bg-blue-50 border border-blue-200 text-blue-600",
   nombre = "",
   apellido = ""
 }) => {
@@ -21,17 +25,14 @@ export const UserAvatar: React.FC<UserAvatarProps> = ({
     let active = true;
     const fetchPhoto = async () => {
       try {
-        const configRaw = localStorage.getItem('sigb_config');
-        if (configRaw) {
-          const config = JSON.parse(configRaw);
-          const dir = config.fotos_usuarios_dir;
-          if (dir && (window as any).electronAPI) {
-            const result = await (window as any).electronAPI.invoke('get-user-photo', dir, dni.trim());
-            if (active) {
-              setPhotoUrl(result);
-            }
-            return;
+        const config = await dbService.getConfig();
+        const dir = config.fotos_usuarios_dir;
+        if (dir && desktopBridge.isDesktop()) {
+          const result = await desktopBridge.getUserPhoto(dir, dni.trim());
+          if (active) {
+            setPhotoUrl(result);
           }
+          return;
         }
       } catch (err) {
         console.error("Error al obtener el avatar del usuario:", err);
@@ -62,7 +63,7 @@ export const UserAvatar: React.FC<UserAvatarProps> = ({
   const initials = `${apellido ? apellido[0] : ''}${nombre ? nombre[0] : ''}`.toUpperCase().trim() || '👤';
 
   return (
-    <div className={`${className} rounded-full bg-blue-50 border border-blue-200 text-blue-600 flex items-center justify-center font-bold ${fallbackSize} select-none`}>
+    <div className={`${className} rounded-full ${fallbackClassName} flex items-center justify-center font-bold ${fallbackSize} select-none`}>
       {initials.length > 0 ? initials : '👤'}
     </div>
   );

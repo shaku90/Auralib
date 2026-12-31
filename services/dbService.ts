@@ -1,84 +1,201 @@
-
 import { Recurso, Usuario, Prestamo, Configuracion, EstadoRecurso, EstadoPrestamo, BackupData, TipoResponsabilidad } from '../types';
 import { CURRENT_SEED_VERSION, RECURSOS_SEMILLA, USUARIOS_SEMILLA, PRESTAMOS_SEMILLA, INDICES_SEMILLA } from './seedData';
 import { normalizarTexto } from '../utils/textUtils';
+import { desktopBridge } from './desktopBridge';
 
 /**
- * SERVICIO DE BASE DE DATOS LOCAL (localStorage)
+ * SERVICIO DE BASE DE DATOS LOCAL
+ * - En escritorio (Tauri): archivos JSON atómicos en app_data_dir gestionados desde Rust,
+ *   con caché en memoria y migración automática única desde localStorage si existían datos previos.
+ * - En navegador (desarrollo): fallback a localStorage.
  */
 
 const esCollator = new Intl.Collator('es');
 
+type CollectionKey =
+  | 'recursos'
+  | 'usuarios'
+  | 'prestamos'
+  | 'autoridades'
+  | 'autoridades_tipos'
+  | 'indices'
+  | 'config';
+
 const STORAGE_KEYS = {
-  RECURSOS: 'sigb_recursos',
-  USUARIOS: 'sigb_usuarios',
-  PRESTAMOS: 'sigb_prestamos',
-  AUTORIDADES: 'sigb_autoridades',
-  AUTORIDADES_TIPOS: 'sigb_autoridades_tipos',
-  INDICES: 'sigb_indices',
-  CONFIG: 'sigb_config'
+  RECURSOS: 'recursos' as CollectionKey,
+  USUARIOS: 'usuarios' as CollectionKey,
+  PRESTAMOS: 'prestamos' as CollectionKey,
+  AUTORIDADES: 'autoridades' as CollectionKey,
+  AUTORIDADES_TIPOS: 'autoridades_tipos' as CollectionKey,
+  INDICES: 'indices' as CollectionKey,
+  CONFIG: 'config' as CollectionKey
 };
 
-// Datos semilla: solo se cargan en la primera instalación cuando la base de datos está vacía
-const seedData = () => {
-  if (typeof window === 'undefined' || typeof localStorage === 'undefined') return;
-  const SEED_VERSION_KEY = 'sigb_seed_version';
-  const rawRecursos = localStorage.getItem(STORAGE_KEYS.RECURSOS);
-  
-  // Si ya existen recursos en el sistema, NUNCA sobreescribir ni reiniciar datos del usuario
+const ALL_COLLECTIONS: CollectionKey[] = [
+  STORAGE_KEYS.RECURSOS,
+  STORAGE_KEYS.USUARIOS,
+  STORAGE_KEYS.PRESTAMOS,
+  STORAGE_KEYS.AUTORIDADES,
+  STORAGE_KEYS.AUTORIDADES_TIPOS,
+  STORAGE_KEYS.INDICES,
+  STORAGE_KEYS.CONFIG
+];
+
+const LEGACY_LOCALSTORAGE_KEYS: Record<CollectionKey, string> = {
+  recursos: 'sigb_recursos',
+  usuarios: 'sigb_usuarios',
+  prestamos: 'sigb_prestamos',
+  autoridades: 'sigb_autoridades',
+  autoridades_tipos: 'sigb_autoridades_tipos',
+  indices: 'sigb_indices',
+  config: 'sigb_config'
+};
+
+const SEED_VERSION_KEY = 'sigb_seed_version';
+
+const memoryCache = new Map<CollectionKey, string | null>();
+let initPromise: Promise<void> | null = null;
+
+const readRaw = (key: CollectionKey): string | null => {
+  if (desktopBridge.isDesktop()) {
+    return memoryCache.get(key) ?? null;
+  }
+  if (typeof window === 'undefined' || typeof localStorage === 'undefined') return null;
+  return localStorage.getItem(LEGACY_LOCALSTORAGE_KEYS[key]);
+};
+
+const writeRaw = async (key: CollectionKey, jsonContent: string): Promise<void> => {
+  if (desktopBridge.isDesktop()) {
+    memoryCache.set(key, jsonContent);
+    await desktopBridge.dbWriteCollection(key, jsonContent);
+    return;
+  }
+  if (typeof window !== 'undefined' && typeof localStorage !== 'undefined') {
+    localStorage.setItem(LEGACY_LOCALSTORAGE_KEYS[key], jsonContent);
+  }
+};
+
+const removeRaw = async (key: CollectionKey): Promise<void> => {
+  if (desktopBridge.isDesktop()) {
+    memoryCache.set(key, null);
+    await desktopBridge.dbDeleteCollection(key);
+    return;
+  }
+  if (typeof window !== 'undefined' && typeof localStorage !== 'undefined') {
+    localStorage.removeItem(LEGACY_LOCALSTORAGE_KEYS[key]);
+  }
+};
+
+// Poblar catálogo de demostración inicial
+const populateSeedData = async (): Promise<void> => {
+  await writeRaw(STORAGE_KEYS.RECURSOS, JSON.stringify(RECURSOS_SEMILLA, null, 2));
+  await writeRaw(STORAGE_KEYS.USUARIOS, JSON.stringify(USUARIOS_SEMILLA, null, 2));
+  await writeRaw(STORAGE_KEYS.PRESTAMOS, JSON.stringify(PRESTAMOS_SEMILLA, null, 2));
+  await writeRaw(STORAGE_KEYS.INDICES, JSON.stringify(INDICES_SEMILLA, null, 2));
+
+  const autoresSemilla = Array.from(new Set(RECURSOS_SEMILLA.flatMap(r => {
+    const list: string[] = [];
+    if (r.responsabilidad_principal?.nombre) {
+      list.push(r.responsabilidad_principal.nombre.trim());
+    }
+    if (r.responsabilidad_secundaria) {
+      r.responsabilidad_secundaria.forEach(sec => {
+        if (sec.nombre) list.push(sec.nombre.trim());
+      });
+    }
+    return list;
+  }))).filter(Boolean).sort(esCollator.compare);
+  await writeRaw(STORAGE_KEYS.AUTORIDADES, JSON.stringify(autoresSemilla, null, 2));
+
+  const seedTypesMap: Record<string, TipoResponsabilidad> = {};
+  RECURSOS_SEMILLA.forEach(r => {
+    if (r.responsabilidad_principal?.nombre) {
+      seedTypesMap[r.responsabilidad_principal.nombre.toLowerCase().trim()] = r.responsabilidad_principal.tipo || 'AUTOR';
+    }
+    if (r.responsabilidad_secundaria) {
+      r.responsabilidad_secundaria.forEach(sec => {
+        if (sec.nombre) {
+          seedTypesMap[sec.nombre.toLowerCase().trim()] = sec.tipo || 'AUTOR';
+        }
+      });
+    }
+  });
+  await writeRaw(STORAGE_KEYS.AUTORIDADES_TIPOS, JSON.stringify(seedTypesMap, null, 2));
+
+  if (typeof window !== 'undefined' && typeof localStorage !== 'undefined') {
+    localStorage.setItem(SEED_VERSION_KEY, CURRENT_SEED_VERSION);
+  }
+};
+
+const initializeStorage = async (): Promise<void> => {
+  if (typeof window === 'undefined') return;
+
+  if (desktopBridge.isDesktop()) {
+    const diskData = await desktopBridge.dbReadAll();
+    for (const col of ALL_COLLECTIONS) {
+      memoryCache.set(col, diskData[col] ?? null);
+    }
+
+    const rawRecursos = memoryCache.get(STORAGE_KEYS.RECURSOS) ?? null;
+    if (rawRecursos !== null) {
+      try {
+        JSON.parse(rawRecursos);
+        return;
+      } catch {
+        console.warn('Datos en disco no válidos, se procederá a restaurar estructura inicial.');
+      }
+    } else if (typeof localStorage !== 'undefined') {
+      // Migración única automática si el usuario tenía datos previos en localStorage de Tauri
+      const legacyRecursos = localStorage.getItem(LEGACY_LOCALSTORAGE_KEYS.recursos);
+      if (legacyRecursos !== null) {
+        try {
+          JSON.parse(legacyRecursos);
+          for (const col of ALL_COLLECTIONS) {
+            const legacyVal = localStorage.getItem(LEGACY_LOCALSTORAGE_KEYS[col]);
+            if (legacyVal !== null) {
+              await writeRaw(col, legacyVal);
+            }
+          }
+          return;
+        } catch {
+          console.warn('Datos previos de localStorage no válidos, se cargará estructura inicial.');
+        }
+      }
+    }
+
+    await populateSeedData();
+    return;
+  }
+
+  // Fallback navegador
+  const rawRecursos = readRaw(STORAGE_KEYS.RECURSOS);
   if (rawRecursos !== null) {
     try {
       JSON.parse(rawRecursos);
-      // Datos existentes válidos: preservar intacta la base de datos del usuario
       return;
-    } catch (e) {
+    } catch {
       console.warn('Datos locales no válidos, se procederá a restaurar estructura inicial.');
     }
   }
-
-  // Primera instalación limpia: poblar catálogo de demostración inicial
-  localStorage.setItem(STORAGE_KEYS.RECURSOS, JSON.stringify(RECURSOS_SEMILLA));
-  localStorage.setItem(STORAGE_KEYS.USUARIOS, JSON.stringify(USUARIOS_SEMILLA));
-  localStorage.setItem(STORAGE_KEYS.PRESTAMOS, JSON.stringify(PRESTAMOS_SEMILLA));
-  localStorage.setItem(STORAGE_KEYS.INDICES, JSON.stringify(INDICES_SEMILLA));
-
-    const autoresSemilla = Array.from(new Set(RECURSOS_SEMILLA.flatMap(r => {
-      const list = [];
-      if (r.responsabilidad_principal?.nombre) {
-        list.push(r.responsabilidad_principal.nombre.trim());
-      }
-      if (r.responsabilidad_secundaria) {
-        r.responsabilidad_secundaria.forEach(sec => {
-          if (sec.nombre) list.push(sec.nombre.trim());
-        });
-      }
-      return list;
-    }))).filter(Boolean).sort(esCollator.compare);
-    localStorage.setItem(STORAGE_KEYS.AUTORIDADES, JSON.stringify(autoresSemilla));
-
-    const seedTypesMap: Record<string, TipoResponsabilidad> = {};
-    RECURSOS_SEMILLA.forEach(r => {
-      if (r.responsabilidad_principal?.nombre) {
-        seedTypesMap[r.responsabilidad_principal.nombre.toLowerCase().trim()] = r.responsabilidad_principal.tipo || 'AUTOR';
-      }
-      if (r.responsabilidad_secundaria) {
-        r.responsabilidad_secundaria.forEach(sec => {
-          if (sec.nombre) {
-            seedTypesMap[sec.nombre.toLowerCase().trim()] = sec.tipo || 'AUTOR';
-          }
-        });
-      }
-    });
-    localStorage.setItem(STORAGE_KEYS.AUTORIDADES_TIPOS, JSON.stringify(seedTypesMap));
-
-    localStorage.setItem(SEED_VERSION_KEY, CURRENT_SEED_VERSION);
+  await populateSeedData();
 };
 
-seedData();
+const ensureInitialized = (): Promise<void> => {
+  if (!initPromise) {
+    initPromise = initializeStorage().catch(err => {
+      console.error('Error inicializando almacenamiento de Auralib:', err);
+      initPromise = null;
+      throw err;
+    });
+  }
+  return initPromise;
+};
 
-// Helpers de simulación
-const getList = <T>(key: string): T[] => {
-  const rawData = localStorage.getItem(key);
+void ensureInitialized();
+
+// Helpers de lectura y escritura de colecciones
+const getList = <T>(key: CollectionKey): T[] => {
+  const rawData = readRaw(key);
   if (!rawData) return [];
   try {
     const list = JSON.parse(rawData);
@@ -94,10 +211,11 @@ const getList = <T>(key: string): T[] => {
     }
     return list as T[];
   } catch (error) {
-    console.error("Error al parsear clave de localStorage:", key, error);
+    console.error('Error al parsear colección:', key, error);
     return [];
   }
 };
+
 const ORDEN_CAMPOS_RECURSO: (keyof Recurso)[] = [
   'id',
   'tipo_material',
@@ -165,24 +283,22 @@ const ordenarCamposRecurso = (recurso: Recurso): Recurso => {
   return ordenado as Recurso;
 };
 
-const saveList = (key: string, data: any[]) => {
-  localStorage.setItem(key, JSON.stringify(data));
+const saveList = async (key: CollectionKey, data: any[]): Promise<void> => {
+  await writeRaw(key, JSON.stringify(data, null, 2));
 };
 
 // Helpers para tipos de autoridades ('AUTOR', 'CORPORATIVA', 'GEOGRAFICA')
 const getAuthorityTypesMap = (): Record<string, TipoResponsabilidad> => {
-  if (typeof window === 'undefined' || typeof localStorage === 'undefined') return {};
   try {
-    const raw = localStorage.getItem(STORAGE_KEYS.AUTORIDADES_TIPOS);
+    const raw = readRaw(STORAGE_KEYS.AUTORIDADES_TIPOS);
     return raw ? JSON.parse(raw) : {};
   } catch {
     return {};
   }
 };
 
-const saveAuthorityTypesMap = (map: Record<string, TipoResponsabilidad>) => {
-  if (typeof window === 'undefined' || typeof localStorage === 'undefined') return;
-  localStorage.setItem(STORAGE_KEYS.AUTORIDADES_TIPOS, JSON.stringify(map));
+const saveAuthorityTypesMap = async (map: Record<string, TipoResponsabilidad>): Promise<void> => {
+  await writeRaw(STORAGE_KEYS.AUTORIDADES_TIPOS, JSON.stringify(map, null, 2));
 };
 
 // Actualización en lote de autoridades y términos de indización al guardar uno o varios recursos
@@ -206,7 +322,7 @@ const registrarAutoresYTemas = async (recursos: Partial<Recurso>[]) => {
   }
 
   if (indicesCambiaron) {
-    saveList(STORAGE_KEYS.INDICES, Array.from(setIndices).sort(esCollator.compare));
+    await saveList(STORAGE_KEYS.INDICES, Array.from(setIndices).sort(esCollator.compare));
   }
 
   // 2. Autoridades de autores y sus tipos (solo reescribir si hay cambios)
@@ -253,10 +369,10 @@ const registrarAutoresYTemas = async (recursos: Partial<Recurso>[]) => {
     }
 
     if (autoridadesCambiaron) {
-      saveList(STORAGE_KEYS.AUTORIDADES, nuevosAutores.sort(esCollator.compare));
+      await saveList(STORAGE_KEYS.AUTORIDADES, nuevosAutores.sort(esCollator.compare));
     }
     if (tiposCambiaron) {
-      saveAuthorityTypesMap(typesMap);
+      await saveAuthorityTypesMap(typesMap);
     }
   }
 };
@@ -264,66 +380,98 @@ const registrarAutoresYTemas = async (recursos: Partial<Recurso>[]) => {
 export const dbService = {
   // --- SISTEMA Y BACKUP ---
   resetearBaseDeDatos: async (): Promise<void> => {
-    localStorage.removeItem(STORAGE_KEYS.RECURSOS);
-    localStorage.removeItem(STORAGE_KEYS.USUARIOS);
-    localStorage.removeItem(STORAGE_KEYS.PRESTAMOS);
-    localStorage.removeItem(STORAGE_KEYS.INDICES);
-    localStorage.removeItem(STORAGE_KEYS.AUTORIDADES);
-    localStorage.removeItem(STORAGE_KEYS.AUTORIDADES_TIPOS);
-    localStorage.removeItem(STORAGE_KEYS.CONFIG);
-    seedData();
+    await ensureInitialized();
+    for (const col of ALL_COLLECTIONS) {
+      await removeRaw(col);
+    }
+    await populateSeedData();
   },
+
   vaciarBaseDeDatos: async (): Promise<void> => {
-    localStorage.setItem(STORAGE_KEYS.RECURSOS, JSON.stringify([]));
-    localStorage.setItem(STORAGE_KEYS.USUARIOS, JSON.stringify([]));
-    localStorage.setItem(STORAGE_KEYS.PRESTAMOS, JSON.stringify([]));
-    localStorage.setItem(STORAGE_KEYS.INDICES, JSON.stringify([]));
-    localStorage.setItem(STORAGE_KEYS.AUTORIDADES, JSON.stringify([]));
-    localStorage.setItem(STORAGE_KEYS.AUTORIDADES_TIPOS, JSON.stringify({}));
-    
+    await ensureInitialized();
+    await saveList(STORAGE_KEYS.RECURSOS, []);
+    await saveList(STORAGE_KEYS.USUARIOS, []);
+    await saveList(STORAGE_KEYS.PRESTAMOS, []);
+    await saveList(STORAGE_KEYS.INDICES, []);
+    await saveList(STORAGE_KEYS.AUTORIDADES, []);
+    await saveAuthorityTypesMap({});
+
     const defaultConfig: Configuracion = {
       nombre_biblioteca: '',
       dias_prestamo: 7
     };
-    localStorage.setItem(STORAGE_KEYS.CONFIG, JSON.stringify(defaultConfig));
-    localStorage.setItem('sigb_seed_version', CURRENT_SEED_VERSION);
+    await writeRaw(STORAGE_KEYS.CONFIG, JSON.stringify(defaultConfig, null, 2));
+    if (typeof window !== 'undefined' && typeof localStorage !== 'undefined') {
+      localStorage.setItem(SEED_VERSION_KEY, CURRENT_SEED_VERSION);
+    }
   },
+
   getConfig: async (): Promise<Configuracion> => {
+    await ensureInitialized();
     try {
-      const raw = localStorage.getItem(STORAGE_KEYS.CONFIG);
+      const raw = readRaw(STORAGE_KEYS.CONFIG);
       if (!raw) return { nombre_biblioteca: '', dias_prestamo: 7 };
       return JSON.parse(raw);
-    } catch (e) {
+    } catch {
       return { nombre_biblioteca: '', dias_prestamo: 7 };
     }
   },
+
   saveConfig: async (config: Configuracion): Promise<void> => {
-    localStorage.setItem(STORAGE_KEYS.CONFIG, JSON.stringify(config));
+    await ensureInitialized();
+    await writeRaw(STORAGE_KEYS.CONFIG, JSON.stringify(config, null, 2));
   },
+
   exportarDatos: async (): Promise<BackupData> => {
+    await ensureInitialized();
+    const recursos = getList<Recurso>(STORAGE_KEYS.RECURSOS).map(ordenarCamposRecurso);
     return {
-      recursos: getList<Recurso>(STORAGE_KEYS.RECURSOS).map(ordenarCamposRecurso),
+      recursos,
       usuarios: getList<Usuario>(STORAGE_KEYS.USUARIOS),
       prestamos: getList<Prestamo>(STORAGE_KEYS.PRESTAMOS),
       indices: getList<string>(STORAGE_KEYS.INDICES),
       autoridades: await dbService.listarAutoridades(),
+      autoridades_tipos: await dbService.obtenerTiposAutoridades(recursos),
       config: await dbService.getConfig(),
       timestamp: new Date().toISOString()
     };
   },
+
   importarDatos: async (data: BackupData): Promise<void> => {
-    if (!data.recursos || !data.usuarios) throw new Error("Formato de backup inválido");
-    
-    saveList(STORAGE_KEYS.RECURSOS, data.recursos.map(ordenarCamposRecurso));
-    localStorage.setItem(STORAGE_KEYS.USUARIOS, JSON.stringify(data.usuarios));
-    localStorage.setItem(STORAGE_KEYS.PRESTAMOS, JSON.stringify(data.prestamos));
-    localStorage.setItem(STORAGE_KEYS.INDICES, JSON.stringify(data.indices || []));
-    localStorage.setItem(STORAGE_KEYS.AUTORIDADES, JSON.stringify(data.autoridades || []));
-    localStorage.setItem(STORAGE_KEYS.CONFIG, JSON.stringify(data.config || {}));
-    localStorage.setItem('sigb_seed_version', CURRENT_SEED_VERSION);
+    await ensureInitialized();
+    if (!data.recursos || !data.usuarios) throw new Error('Formato de backup inválido');
+
+    const recursosOrdenados = data.recursos.map(ordenarCamposRecurso);
+    await saveList(STORAGE_KEYS.RECURSOS, recursosOrdenados);
+    await saveList(STORAGE_KEYS.USUARIOS, data.usuarios);
+    await saveList(STORAGE_KEYS.PRESTAMOS, data.prestamos || []);
+    await saveList(STORAGE_KEYS.INDICES, data.indices || []);
+
+    if (Array.isArray(data.autoridades)) {
+      await saveList(STORAGE_KEYS.AUTORIDADES, data.autoridades);
+    } else {
+      await removeRaw(STORAGE_KEYS.AUTORIDADES);
+      await dbService.listarAutoridades();
+    }
+
+    if (data.autoridades_tipos && typeof data.autoridades_tipos === 'object') {
+      await saveAuthorityTypesMap(data.autoridades_tipos);
+    } else {
+      await saveAuthorityTypesMap({});
+      await dbService.obtenerTiposAutoridades(recursosOrdenados);
+    }
+
+    await writeRaw(
+      STORAGE_KEYS.CONFIG,
+      JSON.stringify(data.config || { nombre_biblioteca: '', dias_prestamo: 7 }, null, 2)
+    );
+    if (typeof window !== 'undefined' && typeof localStorage !== 'undefined') {
+      localStorage.setItem(SEED_VERSION_KEY, CURRENT_SEED_VERSION);
+    }
   },
 
   verificarYEjecutarBackupAutomatico: async (forzar: boolean = false): Promise<{ ejecutado: boolean; mensaje?: string }> => {
+    await ensureInitialized();
     const config = await dbService.getConfig();
     if (!config.backup_auto_habilitado && !forzar) {
       return { ejecutado: false };
@@ -354,11 +502,11 @@ export const dbService = {
     const nombreArchivo = `auralib_backup_auto_${fechaHoyStr}.json`;
     const jsonContent = JSON.stringify(backupData, null, 2);
 
-    const isElectron = typeof window !== 'undefined' && (window as any).electronAPI;
+    const isDesktop = desktopBridge.isDesktop();
 
-    if (isElectron && config.backup_dir) {
+    if (isDesktop && config.backup_dir) {
       try {
-        const res = await (window as any).electronAPI.invoke('save-backup-file', {
+        const res = await desktopBridge.saveBackupFile({
           folderPath: config.backup_dir,
           filename: nombreArchivo,
           content: jsonContent
@@ -369,18 +517,18 @@ export const dbService = {
           await dbService.saveConfig(config);
           return { ejecutado: true, mensaje: `Copia de seguridad guardada en: ${res.fullPath}` };
         } else {
-          console.warn('Error al guardar respaldo automático en Electron:', res?.error);
+          console.warn('Error al guardar respaldo automático en Tauri:', res?.error);
           return { ejecutado: false, mensaje: res?.error || 'No se pudo guardar el archivo de respaldo.' };
         }
       } catch (err: any) {
-        console.error('Excepción guardando respaldo automático en Electron:', err);
+        console.error('Excepción guardando respaldo automático en Tauri:', err);
         return { ejecutado: false, mensaje: err.message };
       }
-    } else if (!isElectron && (config.backup_auto_habilitado || forzar)) {
-      const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(jsonContent);
+    } else if (!isDesktop && (config.backup_auto_habilitado || forzar)) {
+      const dataStr = 'data:text/json;charset=utf-8,' + encodeURIComponent(jsonContent);
       const downloadAnchorNode = document.createElement('a');
-      downloadAnchorNode.setAttribute("href", dataStr);
-      downloadAnchorNode.setAttribute("download", nombreArchivo);
+      downloadAnchorNode.setAttribute('href', dataStr);
+      downloadAnchorNode.setAttribute('download', nombreArchivo);
       document.body.appendChild(downloadAnchorNode);
       downloadAnchorNode.click();
       downloadAnchorNode.remove();
@@ -395,77 +543,86 @@ export const dbService = {
 
   // --- USUARIOS ---
   buscarUsuarioPorDNI: async (dni: string): Promise<Usuario | undefined> => {
+    await ensureInitialized();
     const usuarios = getList<Usuario>(STORAGE_KEYS.USUARIOS);
     return usuarios.find(u => u.dni === dni);
   },
-  
-  // NUEVO METODO DE BÚSQUEDA FLEXIBLE
+
   buscarUsuarios: async (termino: string): Promise<Usuario[]> => {
-      const usuarios = getList<Usuario>(STORAGE_KEYS.USUARIOS);
-      if(!termino) return [];
-      const t = normalizarTexto(termino);
-      
-      return usuarios.filter(u => 
-        normalizarTexto(u.dni).includes(t) || 
-        normalizarTexto(u.nombre).includes(t) || 
-        normalizarTexto(u.apellido).includes(t)
-      );
+    await ensureInitialized();
+    const usuarios = getList<Usuario>(STORAGE_KEYS.USUARIOS);
+    if (!termino) return [];
+    const t = normalizarTexto(termino);
+
+    return usuarios.filter(u =>
+      normalizarTexto(u.dni).includes(t) ||
+      normalizarTexto(u.nombre).includes(t) ||
+      normalizarTexto(u.apellido).includes(t)
+    );
   },
 
   crearUsuario: async (usuario: Omit<Usuario, 'id'>): Promise<Usuario> => {
+    await ensureInitialized();
     const usuarios = getList<Usuario>(STORAGE_KEYS.USUARIOS);
     const newId = (Math.max(...usuarios.map(u => u.id), 0) || 0) + 1;
     const nuevo = { id: newId, ...usuario };
     usuarios.push(nuevo);
-    saveList(STORAGE_KEYS.USUARIOS, usuarios);
+    await saveList(STORAGE_KEYS.USUARIOS, usuarios);
     return nuevo;
   },
+
   crearUsuariosMasivo: async (nuevosUsuarios: Omit<Usuario, 'id'>[]): Promise<void> => {
+    await ensureInitialized();
     const usuarios = getList<Usuario>(STORAGE_KEYS.USUARIOS);
     let currentId = (Math.max(...usuarios.map(u => u.id), 0) || 0) + 1;
-    
+
     for (const u of nuevosUsuarios) {
       usuarios.push({ id: currentId++, ...u });
     }
-    
-    saveList(STORAGE_KEYS.USUARIOS, usuarios);
+
+    await saveList(STORAGE_KEYS.USUARIOS, usuarios);
   },
+
   actualizarUsuario: async (usuario: Usuario): Promise<void> => {
+    await ensureInitialized();
     const usuarios = getList<Usuario>(STORAGE_KEYS.USUARIOS);
     const index = usuarios.findIndex(u => u.id === usuario.id);
     if (index !== -1) {
       usuarios[index] = usuario;
-      saveList(STORAGE_KEYS.USUARIOS, usuarios);
+      await saveList(STORAGE_KEYS.USUARIOS, usuarios);
     }
   },
+
   eliminarUsuario: async (id: number): Promise<void> => {
-      // Verificar si tiene préstamos activos
-      const prestamos = getList<Prestamo>(STORAGE_KEYS.PRESTAMOS);
-      // Usar igualdad flexible (==) para manejar posibles discrepancias de tipo string/number en localStorage
-      const tienePendientes = prestamos.some(p => p.usuario_id == id && p.estado === EstadoPrestamo.ACTIVO);
-      
-      if(tienePendientes) {
-          throw new Error("No se puede eliminar el usuario porque tiene libros pendientes de devolución.");
-      }
-      
-      let usuarios = getList<Usuario>(STORAGE_KEYS.USUARIOS);
-      const initialLength = usuarios.length;
-      
-      // Filtrar usando desigualdad flexible para mayor seguridad con datos de localStorage
-      usuarios = usuarios.filter(u => u.id != id);
-      
-      if (usuarios.length === initialLength) {
-        console.warn('Advertencia: No se encontró el usuario con ID ' + id + ' para eliminar.');
-      }
-      
-      saveList(STORAGE_KEYS.USUARIOS, usuarios);
+    await ensureInitialized();
+    const prestamos = getList<Prestamo>(STORAGE_KEYS.PRESTAMOS);
+    // Usar igualdad flexible (==) para manejar posibles discrepancias de tipo string/number
+    const tienePendientes = prestamos.some(p => p.usuario_id == id && p.estado === EstadoPrestamo.ACTIVO);
+
+    if (tienePendientes) {
+      throw new Error('No se puede eliminar el usuario porque tiene libros pendientes de devolución.');
+    }
+
+    let usuarios = getList<Usuario>(STORAGE_KEYS.USUARIOS);
+    const initialLength = usuarios.length;
+
+    usuarios = usuarios.filter(u => u.id != id);
+
+    if (usuarios.length === initialLength) {
+      console.warn('Advertencia: No se encontró el usuario con ID ' + id + ' para eliminar.');
+    }
+
+    await saveList(STORAGE_KEYS.USUARIOS, usuarios);
   },
+
   listarUsuarios: async (): Promise<Usuario[]> => {
+    await ensureInitialized();
     return getList<Usuario>(STORAGE_KEYS.USUARIOS);
   },
 
   // --- RECURSOS ---
-  buscarRecursoPorInventario: async (inventario: string): Promise<{recurso: Recurso, ejemplarIndex: number} | undefined> => {
+  buscarRecursoPorInventario: async (inventario: string): Promise<{ recurso: Recurso; ejemplarIndex: number } | undefined> => {
+    await ensureInitialized();
     const recursos = getList<Recurso>(STORAGE_KEYS.RECURSOS);
     for (let i = 0; i < recursos.length; i++) {
       const recurso = recursos[i];
@@ -476,13 +633,14 @@ export const dbService = {
     }
     return undefined;
   },
-  
+
   crearRecurso: async (recurso: Omit<Recurso, 'id'>): Promise<Recurso> => {
+    await ensureInitialized();
     const recursos = getList<Recurso>(STORAGE_KEYS.RECURSOS);
     const newId = (Math.max(...recursos.map(r => r.id), 0) || 0) + 1;
     const nuevo = ordenarCamposRecurso({ id: newId, ...recurso });
     recursos.push(nuevo);
-    saveList(STORAGE_KEYS.RECURSOS, recursos);
+    await saveList(STORAGE_KEYS.RECURSOS, recursos);
 
     await registrarAutoresYTemas([recurso]);
 
@@ -490,6 +648,7 @@ export const dbService = {
   },
 
   crearRecursosMasivo: async (nuevosRecursos: Omit<Recurso, 'id'>[]): Promise<Recurso[]> => {
+    await ensureInitialized();
     if (nuevosRecursos.length === 0) return [];
     const recursos = getList<Recurso>(STORAGE_KEYS.RECURSOS);
     let nextId = (Math.max(...recursos.map(r => r.id), 0) || 0) + 1;
@@ -501,17 +660,18 @@ export const dbService = {
       creados.push(nuevo);
     }
 
-    saveList(STORAGE_KEYS.RECURSOS, recursos);
+    await saveList(STORAGE_KEYS.RECURSOS, recursos);
     await registrarAutoresYTemas(nuevosRecursos);
     return creados;
   },
 
   actualizarRecurso: async (recurso: Recurso): Promise<void> => {
+    await ensureInitialized();
     const recursos = getList<Recurso>(STORAGE_KEYS.RECURSOS);
     const index = recursos.findIndex(r => r.id === recurso.id);
     if (index !== -1) {
       recursos[index] = ordenarCamposRecurso(recurso);
-      saveList(STORAGE_KEYS.RECURSOS, recursos);
+      await saveList(STORAGE_KEYS.RECURSOS, recursos);
 
       await registrarAutoresYTemas([recurso]);
       await dbService.depurarAutoridadesHuerfanas();
@@ -519,39 +679,42 @@ export const dbService = {
   },
 
   listarRecursos: async (): Promise<Recurso[]> => {
+    await ensureInitialized();
     return getList<Recurso>(STORAGE_KEYS.RECURSOS);
   },
 
   eliminarRecurso: async (id: number): Promise<void> => {
+    await ensureInitialized();
     const prestamos = getList<Prestamo>(STORAGE_KEYS.PRESTAMOS);
-    // Verificar si tiene préstamos activos para este recurso
     const tienePendientes = prestamos.some(p => p.recurso_id == id && (p.estado === EstadoPrestamo.ACTIVO || p.estado === EstadoPrestamo.VENCIDO));
-    
+
     if (tienePendientes) {
-      throw new Error("No se puede eliminar el recurso porque tiene ejemplares actualmente en préstamo.");
+      throw new Error('No se puede eliminar el recurso porque tiene ejemplares actualmente en préstamo.');
     }
-    
+
     let recursos = getList<Recurso>(STORAGE_KEYS.RECURSOS);
     recursos = recursos.filter(r => r.id != id);
-    saveList(STORAGE_KEYS.RECURSOS, recursos);
+    await saveList(STORAGE_KEYS.RECURSOS, recursos);
 
     await dbService.depurarAutoridadesHuerfanas();
   },
 
   actualizarEstadoEjemplar: async (recursoId: number, inventario: string, estado: EstadoRecurso): Promise<void> => {
-      const recursos = getList<Recurso>(STORAGE_KEYS.RECURSOS);
-      const recursoIdx = recursos.findIndex(r => r.id === recursoId);
-      if (recursoIdx >= 0) {
-          const ejemplarIdx = recursos[recursoIdx].ejemplares.findIndex(e => e.inventario === inventario);
-          if (ejemplarIdx >= 0) {
-             recursos[recursoIdx].ejemplares[ejemplarIdx].estado = estado;
-             saveList(STORAGE_KEYS.RECURSOS, recursos);
-          }
+    await ensureInitialized();
+    const recursos = getList<Recurso>(STORAGE_KEYS.RECURSOS);
+    const recursoIdx = recursos.findIndex(r => r.id === recursoId);
+    if (recursoIdx >= 0) {
+      const ejemplarIdx = recursos[recursoIdx].ejemplares.findIndex(e => e.inventario === inventario);
+      if (ejemplarIdx >= 0) {
+        recursos[recursoIdx].ejemplares[ejemplarIdx].estado = estado;
+        await saveList(STORAGE_KEYS.RECURSOS, recursos);
       }
+    }
   },
 
   // --- PRESTAMOS ---
   registrarPrestamo: async (usuarioId: number, recursoId: number, inventario: string, dias: number, fechaEstimadaISO?: string, fechaSalidaISO?: string): Promise<void> => {
+    await ensureInitialized();
     const prestamos = getList<Prestamo>(STORAGE_KEYS.PRESTAMOS);
     const fechaSalida = fechaSalidaISO ? new Date(fechaSalidaISO) : new Date();
     let fechaEstimada: Date;
@@ -571,36 +734,38 @@ export const dbService = {
       fecha_devolucion_estimada: fechaEstimada.toISOString(),
       estado: EstadoPrestamo.ACTIVO
     };
-    
+
     prestamos.push(nuevo);
-    saveList(STORAGE_KEYS.PRESTAMOS, prestamos);
+    await saveList(STORAGE_KEYS.PRESTAMOS, prestamos);
     await dbService.actualizarEstadoEjemplar(recursoId, inventario, EstadoRecurso.PRESTADO);
   },
 
   devolverPrestamo: async (prestamoId: number): Promise<void> => {
-      const prestamos = getList<Prestamo>(STORAGE_KEYS.PRESTAMOS);
-      const idx = prestamos.findIndex(p => p.id === prestamoId);
-      if(idx >= 0) {
-          prestamos[idx].estado = EstadoPrestamo.DEVUELTO;
-          prestamos[idx].fecha_devolucion_real = new Date().toISOString();
-          saveList(STORAGE_KEYS.PRESTAMOS, prestamos);
-          await dbService.actualizarEstadoEjemplar(prestamos[idx].recurso_id, prestamos[idx].inventario_ejemplar, EstadoRecurso.DISPONIBLE);
-      }
+    await ensureInitialized();
+    const prestamos = getList<Prestamo>(STORAGE_KEYS.PRESTAMOS);
+    const idx = prestamos.findIndex(p => p.id === prestamoId);
+    if (idx >= 0) {
+      prestamos[idx].estado = EstadoPrestamo.DEVUELTO;
+      prestamos[idx].fecha_devolucion_real = new Date().toISOString();
+      await saveList(STORAGE_KEYS.PRESTAMOS, prestamos);
+      await dbService.actualizarEstadoEjemplar(prestamos[idx].recurso_id, prestamos[idx].inventario_ejemplar, EstadoRecurso.DISPONIBLE);
+    }
   },
 
   renovarPrestamo: async (prestamoId: number, dias: number): Promise<void> => {
-      const prestamos = getList<Prestamo>(STORAGE_KEYS.PRESTAMOS);
-      const idx = prestamos.findIndex(p => p.id === prestamoId);
-      if(idx >= 0) {
-          const nuevaFechaEstimada = new Date();
-          nuevaFechaEstimada.setDate(nuevaFechaEstimada.getDate() + dias);
-          
-          prestamos[idx].fecha_devolucion_estimada = nuevaFechaEstimada.toISOString();
-          prestamos[idx].estado = EstadoPrestamo.ACTIVO;
-          
-          saveList(STORAGE_KEYS.PRESTAMOS, prestamos);
-          await dbService.actualizarEstadoEjemplar(prestamos[idx].recurso_id, prestamos[idx].inventario_ejemplar, EstadoRecurso.PRESTADO);
-      }
+    await ensureInitialized();
+    const prestamos = getList<Prestamo>(STORAGE_KEYS.PRESTAMOS);
+    const idx = prestamos.findIndex(p => p.id === prestamoId);
+    if (idx >= 0) {
+      const nuevaFechaEstimada = new Date();
+      nuevaFechaEstimada.setDate(nuevaFechaEstimada.getDate() + dias);
+
+      prestamos[idx].fecha_devolucion_estimada = nuevaFechaEstimada.toISOString();
+      prestamos[idx].estado = EstadoPrestamo.ACTIVO;
+
+      await saveList(STORAGE_KEYS.PRESTAMOS, prestamos);
+      await dbService.actualizarEstadoEjemplar(prestamos[idx].recurso_id, prestamos[idx].inventario_ejemplar, EstadoRecurso.PRESTADO);
+    }
   },
 
   devolverPrestamoPorInventario: async (inventario: string): Promise<{
@@ -610,41 +775,40 @@ export const dbService = {
     diasVencidos: number;
     otrosPrestamos: any[];
   }> => {
-      const prestamos = getList<Prestamo>(STORAGE_KEYS.PRESTAMOS);
-      const prestamoActivo = prestamos.find(p => p.inventario_ejemplar === inventario && (p.estado === EstadoPrestamo.ACTIVO || p.estado === EstadoPrestamo.VENCIDO));
-      
-      if (!prestamoActivo) {
-          throw new Error("No se encontró un préstamo activo para este inventario.");
-      }
+    await ensureInitialized();
+    const prestamos = getList<Prestamo>(STORAGE_KEYS.PRESTAMOS);
+    const prestamoActivo = prestamos.find(p => p.inventario_ejemplar === inventario && (p.estado === EstadoPrestamo.ACTIVO || p.estado === EstadoPrestamo.VENCIDO));
 
-      const recursos = getList<Recurso>(STORAGE_KEYS.RECURSOS);
-      const usuarios = getList<Usuario>(STORAGE_KEYS.USUARIOS);
-      
-      const recurso = recursos.find(r => r.id === prestamoActivo.recurso_id);
-      const usuario = usuarios.find(u => u.id === prestamoActivo.usuario_id);
+    if (!prestamoActivo) {
+      throw new Error('No se encontró un préstamo activo para este inventario.');
+    }
 
-      // Realizar devolución
-      await dbService.devolverPrestamo(prestamoActivo.id);
+    const recursos = getList<Recurso>(STORAGE_KEYS.RECURSOS);
+    const usuarios = getList<Usuario>(STORAGE_KEYS.USUARIOS);
 
-      // Calcular si estaba vencido (simple diff en días)
-      const hoy = new Date();
-      const fechaEstimada = new Date(prestamoActivo.fecha_devolucion_estimada);
-      const diffTime = hoy.getTime() - fechaEstimada.getTime();
-      const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24)); 
+    const recurso = recursos.find(r => r.id === prestamoActivo.recurso_id);
+    const usuario = usuarios.find(u => u.id === prestamoActivo.usuario_id);
 
-      // Obtener los otros préstamos activos del usuario
-      const otrosPrestamos = usuario ? await dbService.listarPrestamosActivos(usuario.id) : [];
+    await dbService.devolverPrestamo(prestamoActivo.id);
 
-      return {
-          titulo: recurso?.titulo || 'Desconocido',
-          usuario: usuario ? `${usuario.apellido}, ${usuario.nombre}` : 'Desconocido',
-          usuarioId: usuario?.id,
-          diasVencidos: diffDays > 0 ? diffDays : 0,
-          otrosPrestamos
-      };
+    const hoy = new Date();
+    const fechaEstimada = new Date(prestamoActivo.fecha_devolucion_estimada);
+    const diffTime = hoy.getTime() - fechaEstimada.getTime();
+    const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
+
+    const otrosPrestamos = usuario ? await dbService.listarPrestamosActivos(usuario.id) : [];
+
+    return {
+      titulo: recurso?.titulo || 'Desconocido',
+      usuario: usuario ? `${usuario.apellido}, ${usuario.nombre}` : 'Desconocido',
+      usuarioId: usuario?.id,
+      diasVencidos: diffDays > 0 ? diffDays : 0,
+      otrosPrestamos
+    };
   },
 
   listarPrestamosActivos: async (usuarioId?: number): Promise<Prestamo[]> => {
+    await ensureInitialized();
     let prestamos = getList<Prestamo>(STORAGE_KEYS.PRESTAMOS);
     if (usuarioId) {
       prestamos = prestamos.filter(p => p.usuario_id === usuarioId);
@@ -663,14 +827,15 @@ export const dbService = {
         usuario_nombre: usuarioNombreCompleto,
         usuario_dni: usuario?.dni,
         recurso_titulo: recurso?.titulo,
-        libro_titulo: recurso?.titulo, // caso de respaldo
+        libro_titulo: recurso?.titulo,
         libro_inventario: p.inventario_ejemplar,
-        recurso_inventarios: recurso ? recurso.ejemplares.map(e => e.inventario) : [p.inventario_ejemplar],
+        recurso_inventarios: recurso ? recurso.ejemplares.map(e => e.inventario) : [p.inventario_ejemplar]
       };
     });
   },
 
   obtenerHistorialPrestamos: async (usuarioId: number): Promise<Prestamo[]> => {
+    await ensureInitialized();
     const prestamos = getList<Prestamo>(STORAGE_KEYS.PRESTAMOS);
     const usuariosById = new Map(getList<Usuario>(STORAGE_KEYS.USUARIOS).map(u => [u.id, u]));
     const recursosById = new Map(getList<Recurso>(STORAGE_KEYS.RECURSOS).map(r => [r.id, r]));
@@ -684,8 +849,8 @@ export const dbService = {
           ...p,
           usuario_nombre: usuario?.nombre,
           recurso_titulo: recurso?.titulo,
-          libro_titulo: recurso?.titulo, // caso de respaldo
-          recurso_inventarios: recurso ? recurso.ejemplares.map(e => e.inventario) : [p.inventario_ejemplar],
+          libro_titulo: recurso?.titulo,
+          recurso_inventarios: recurso ? recurso.ejemplares.map(e => e.inventario) : [p.inventario_ejemplar]
         };
       })
       .sort((a, b) => new Date(b.fecha_salida).getTime() - new Date(a.fecha_salida).getTime());
@@ -693,16 +858,16 @@ export const dbService = {
 
   // --- INDIZACIÓN ---
   listarTerminosIndizacion: async (): Promise<string[]> => {
+    await ensureInitialized();
     return getList<string>(STORAGE_KEYS.INDICES).sort(esCollator.compare);
   },
 
   eliminarTerminoIndizacion: async (termino: string): Promise<void> => {
-    // 1. Eliminar de la lista global de índices de materia
+    await ensureInitialized();
     const indices = getList<string>(STORAGE_KEYS.INDICES);
     const nuevosIndices = indices.filter(t => t.toUpperCase().trim() !== termino.toUpperCase().trim());
-    saveList(STORAGE_KEYS.INDICES, nuevosIndices);
+    await saveList(STORAGE_KEYS.INDICES, nuevosIndices);
 
-    // 2. Limpiar el término de todos los recursos del catálogo
     const recursos = getList<Recurso>(STORAGE_KEYS.RECURSOS);
     const recursosActualizados = recursos.map(r => {
       if (r.temas && r.temas.length > 0) {
@@ -713,15 +878,15 @@ export const dbService = {
       }
       return r;
     });
-    saveList(STORAGE_KEYS.RECURSOS, recursosActualizados);
+    await saveList(STORAGE_KEYS.RECURSOS, recursosActualizados);
   },
 
   actualizarTerminoIndizacion: async (terminoAnterior: string, nuevoTermino: string): Promise<void> => {
+    await ensureInitialized();
     const anteriorNormalizado = terminoAnterior.toUpperCase().trim();
     const nuevoNormalizado = nuevoTermino.trim();
     if (!nuevoNormalizado) return;
 
-    // 1. Reemplazar en la lista global de índices de materia
     const indices = getList<string>(STORAGE_KEYS.INDICES);
     const nuevosIndices = indices.map(t => {
       if (t.toUpperCase().trim() === anteriorNormalizado) {
@@ -730,11 +895,9 @@ export const dbService = {
       return t;
     });
 
-    // Asegurar que no haya duplicados tras el cambio (por si acaso el nuevo término ya existía)
     const indicesUnicos = Array.from(new Set(nuevosIndices.map(t => t.trim()))).sort(esCollator.compare);
-    saveList(STORAGE_KEYS.INDICES, indicesUnicos);
+    await saveList(STORAGE_KEYS.INDICES, indicesUnicos);
 
-    // 2. Reemplazar en todos los recursos del catálogo
     const recursos = getList<Recurso>(STORAGE_KEYS.RECURSOS);
     const recursosActualizados = recursos.map(r => {
       if (r.temas && r.temas.length > 0) {
@@ -744,7 +907,6 @@ export const dbService = {
           }
           return t;
         });
-        // Filtrar duplicados en los temas del recurso individual
         const temasUnicos = Array.from(new Set(temasActualizados.map(t => t.trim())));
         return {
           ...r,
@@ -753,17 +915,17 @@ export const dbService = {
       }
       return r;
     });
-    saveList(STORAGE_KEYS.RECURSOS, recursosActualizados);
+    await saveList(STORAGE_KEYS.RECURSOS, recursosActualizados);
   },
 
   // --- CONTROL DE AUTORIDADES ---
   listarAutoridades: async (): Promise<string[]> => {
-    const rawData = localStorage.getItem(STORAGE_KEYS.AUTORIDADES);
+    await ensureInitialized();
+    const rawData = readRaw(STORAGE_KEYS.AUTORIDADES);
     if (rawData === null) {
-      // Extraer dinámicamente de los recursos actuales para compatibilidad
       const recursos = getList<Recurso>(STORAGE_KEYS.RECURSOS);
       const list = Array.from(new Set(recursos.flatMap(r => {
-        const autores = [];
+        const autores: string[] = [];
         if (r.responsabilidad_principal?.nombre) {
           autores.push(r.responsabilidad_principal.nombre.trim());
         }
@@ -774,10 +936,10 @@ export const dbService = {
         }
         return autores;
       }))).filter(Boolean).sort(esCollator.compare);
-      saveList(STORAGE_KEYS.AUTORIDADES, list);
+      await saveList(STORAGE_KEYS.AUTORIDADES, list);
       return list;
     }
-    
+
     try {
       const parsed = JSON.parse(rawData);
       if (Array.isArray(parsed)) {
@@ -790,22 +952,22 @@ export const dbService = {
           }
           return '';
         }).filter(Boolean);
-        
+
         const cleanList = Array.from(new Set(list)).sort(esCollator.compare);
         if (parsed.some(item => item && typeof item === 'object')) {
-          saveList(STORAGE_KEYS.AUTORIDADES, cleanList);
+          await saveList(STORAGE_KEYS.AUTORIDADES, cleanList);
         }
         return cleanList;
       }
     } catch (e) {
-      console.error("Error parsing authorities list:", e);
+      console.error('Error parsing authorities list:', e);
     }
     return [];
   },
 
   obtenerTiposAutoridades: async (recursosExistentes?: Recurso[]): Promise<Record<string, TipoResponsabilidad>> => {
+    await ensureInitialized();
     const typesMap = getAuthorityTypesMap();
-    // Complementar con los tipos de las responsabilidades presentes en los recursos
     const recursos = recursosExistentes ?? getList<Recurso>(STORAGE_KEYS.RECURSOS);
     let changed = false;
     recursos.forEach(r => {
@@ -829,28 +991,26 @@ export const dbService = {
       }
     });
     if (changed) {
-      saveAuthorityTypesMap(typesMap);
+      await saveAuthorityTypesMap(typesMap);
     }
     return typesMap;
   },
 
   eliminarAutoridad: async (autor: string): Promise<void> => {
+    await ensureInitialized();
     const autorNormalizado = autor.toLowerCase().trim();
-    
-    // 1. Eliminar de la lista global de autoridades
+
     const autoridades = await dbService.listarAutoridades();
     const nuevasAutoridades = autoridades.filter(a => a.toLowerCase().trim() !== autorNormalizado);
-    saveList(STORAGE_KEYS.AUTORIDADES, nuevasAutoridades);
+    await saveList(STORAGE_KEYS.AUTORIDADES, nuevasAutoridades);
 
-    // Eliminar también del mapa de tipos
     const typesMap = getAuthorityTypesMap();
     delete typesMap[autorNormalizado];
-    saveAuthorityTypesMap(typesMap);
+    await saveAuthorityTypesMap(typesMap);
 
-    // 2. Borrar o limpiar del catálogo bibliográfico
     const recursos = getList<Recurso>(STORAGE_KEYS.RECURSOS);
     const recursosActualizados = recursos.map(r => {
-      let principalModificada = { ...r.responsabilidad_principal };
+      const principalModificada = { ...r.responsabilidad_principal };
       if (principalModificada.nombre && principalModificada.nombre.toLowerCase().trim() === autorNormalizado) {
         principalModificada.nombre = '';
       }
@@ -866,10 +1026,11 @@ export const dbService = {
         responsabilidad_secundaria: secundariasModificadas
       };
     });
-    saveList(STORAGE_KEYS.RECURSOS, recursosActualizados);
+    await saveList(STORAGE_KEYS.RECURSOS, recursosActualizados);
   },
 
   depurarAutoridadesHuerfanas: async (): Promise<string[]> => {
+    await ensureInitialized();
     const recursos = getList<Recurso>(STORAGE_KEYS.RECURSOS);
     const nombresUsados = new Set<string>();
 
@@ -888,7 +1049,7 @@ export const dbService = {
       }
     });
 
-    const rawData = localStorage.getItem(STORAGE_KEYS.AUTORIDADES);
+    const rawData = readRaw(STORAGE_KEYS.AUTORIDADES);
     let autoridades: string[] = [];
     if (rawData) {
       try {
@@ -897,7 +1058,7 @@ export const dbService = {
           autoridades = parsed.map((item: any) => typeof item === 'string' ? item.trim() : (item?.nombre || '').trim()).filter(Boolean);
         }
       } catch (e) {
-        console.error("Error al leer autoridades para depuración:", e);
+        console.error('Error al leer autoridades para depuración:', e);
       }
     } else {
       autoridades = await dbService.listarAutoridades();
@@ -907,9 +1068,8 @@ export const dbService = {
       autoridades.filter(a => nombresUsados.has(a.toLowerCase().trim()))
     )).sort(esCollator.compare);
 
-    saveList(STORAGE_KEYS.AUTORIDADES, autoridadesActivas);
+    await saveList(STORAGE_KEYS.AUTORIDADES, autoridadesActivas);
 
-    // Limpiar tipos de autoridades obsoletas que ya no figuran en ningún recurso
     const typesMap = getAuthorityTypesMap();
     let typesChanged = false;
     Object.keys(typesMap).forEach(key => {
@@ -919,19 +1079,19 @@ export const dbService = {
       }
     });
     if (typesChanged) {
-      saveAuthorityTypesMap(typesMap);
+      await saveAuthorityTypesMap(typesMap);
     }
 
     return autoridadesActivas;
   },
 
   actualizarAutoridad: async (autorAnterior: string, nuevoAutor: string, nuevoTipo?: TipoResponsabilidad): Promise<void> => {
+    await ensureInitialized();
     const anteriorNormalizado = autorAnterior.toLowerCase().trim();
     const nuevoTrimmed = nuevoAutor.trim();
     const nuevoNormalizado = nuevoTrimmed.toLowerCase();
     if (!nuevoTrimmed) return;
 
-    // 1. Reemplazar en la lista global de autoridades
     const autoridades = await dbService.listarAutoridades();
     const nuevasAutoridades = autoridades.map(a => {
       if (a.toLowerCase().trim() === anteriorNormalizado) {
@@ -940,20 +1100,18 @@ export const dbService = {
       return a;
     });
     const autoridadesUnicas = Array.from(new Set(nuevasAutoridades.map(a => a.trim()))).sort(esCollator.compare);
-    saveList(STORAGE_KEYS.AUTORIDADES, autoridadesUnicas);
+    await saveList(STORAGE_KEYS.AUTORIDADES, autoridadesUnicas);
 
-    // Actualizar mapa de tipos
     const typesMap = getAuthorityTypesMap();
     const tipoAnterior = typesMap[anteriorNormalizado] || 'AUTOR';
     const tipoFinal = nuevoTipo || tipoAnterior;
     delete typesMap[anteriorNormalizado];
     typesMap[nuevoNormalizado] = tipoFinal;
-    saveAuthorityTypesMap(typesMap);
+    await saveAuthorityTypesMap(typesMap);
 
-    // 2. Reemplazar en todos los recursos del catálogo
     const recursos = getList<Recurso>(STORAGE_KEYS.RECURSOS);
     const recursosActualizados = recursos.map(r => {
-      let principalModificada = { ...r.responsabilidad_principal };
+      const principalModificada = { ...r.responsabilidad_principal };
       if (principalModificada.nombre && principalModificada.nombre.toLowerCase().trim() === anteriorNormalizado) {
         principalModificada.nombre = nuevoTrimmed;
         if (nuevoTipo) {
@@ -979,6 +1137,6 @@ export const dbService = {
         responsabilidad_secundaria: secundariasModificadas
       };
     });
-    saveList(STORAGE_KEYS.RECURSOS, recursosActualizados);
+    await saveList(STORAGE_KEYS.RECURSOS, recursosActualizados);
   }
 };

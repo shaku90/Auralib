@@ -24,7 +24,7 @@ El objetivo principal de **Auralib** es simplificar la labor cotidiana del bibli
 ## 🛠️ Tecnologías utilizadas
 
 - **Frontend:** React 19, TypeScript, Tailwind CSS.
-- **Aplicación de escritorio:** Electron (empaquetado para Windows y Linux).
+- **Aplicación de escritorio:** Tauri v2 + Rust (empaquetado para Windows y Linux).
 - **Empaquetador:** Vite.
 - **Estándares bibliotecológicos:** MARC21 / ISO 2709, MARC XML, Z39.50 y CSV.
 

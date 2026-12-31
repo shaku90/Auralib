@@ -1,6 +1,7 @@
 
 import React, { useState, useEffect, useMemo } from 'react';
 import { dbService } from '../services/dbService';
+import { desktopBridge } from '../services/desktopBridge';
 import { Recurso, EstadoRecurso, Responsabilidad, TipoResponsabilidad, Ejemplar } from '../types';
 import { ImagenRegistro } from '../components/ImagenRegistro';
 import { esAutorDuplicado, normalizarTexto } from '../utils/textUtils';
@@ -1530,13 +1531,9 @@ const Catalog: React.FC<CatalogProps> = ({ initialStep = 'list' }) => {
                                                         rel="noopener noreferrer" 
                                                         onClick={(e) => {
                                                             const fullUrl = l.url_recurso!.startsWith('http') ? l.url_recurso! : `https://${l.url_recurso!}`;
-                                                            if (typeof window !== 'undefined' && (window as any).electronAPI) {
+                                                            if (desktopBridge.isDesktop()) {
                                                                 e.preventDefault();
-                                                                if ((window as any).electronAPI.openExternal) {
-                                                                    (window as any).electronAPI.openExternal(fullUrl);
-                                                                } else {
-                                                                    (window as any).electronAPI.invoke('open-external-url', fullUrl);
-                                                                }
+                                                                desktopBridge.openExternal(fullUrl);
                                                             }
                                                         }}
                                                         className="text-blue-600 hover:text-blue-800 hover:underline font-mono text-xs block mt-1 break-all flex items-center gap-1"
@@ -1581,7 +1578,7 @@ const Catalog: React.FC<CatalogProps> = ({ initialStep = 'list' }) => {
                                             )}
                                         </div>
 
-                                        {l.coleccion && (Array.isArray(l.coleccion) ? l.coleccion.some(c => c.trim() !== '') : l.coleccion.trim() !== '') && (
+                                        {l.coleccion && (Array.isArray(l.coleccion) ? l.coleccion.some(c => c.trim() !== '') : String(l.coleccion).trim() !== '') && (
                                             <div className="border-t border-pink-100/60 bg-pink-50/60 -mx-3.5 px-3.5 py-2.5 text-xs mt-2.5">
                                                 <span className="text-pink-700 block font-semibold uppercase tracking-wider text-[10px] mb-1 font-sans">Serie / Colección</span>
                                                 <span className="font-semibold text-pink-900">
@@ -1601,7 +1598,7 @@ const Catalog: React.FC<CatalogProps> = ({ initialStep = 'list' }) => {
                                                     ) : (
                                                         <button
                                                             type="button"
-                                                            onClick={() => handleFilterShortcut(extraerTituloSerie(l.coleccion as string))}
+                                                            onClick={() => handleFilterShortcut(extraerTituloSerie(String(l.coleccion)))}
                                                             className="hover:underline decoration-1 underline-offset-2 text-left focus:outline-none cursor-pointer"
                                                         >
                                                             {l.coleccion}

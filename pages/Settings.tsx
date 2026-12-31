@@ -1,13 +1,18 @@
 
 import React, { useEffect, useState, useRef } from 'react';
+import { getVersion } from '@tauri-apps/api/app';
 import Papa from 'papaparse';
+import pkg from '../package.json';
 import { dbService } from '../services/dbService';
+import { desktopBridge } from '../services/desktopBridge';
 import { Configuracion, Usuario, RolUsuario } from '../types';
 import { marcService } from '../services/marcService';
 import { esAutorDuplicado } from '../utils/textUtils';
+import { generarArchivoOds } from '../utils/odsExport';
 import { Z3950ServersManager } from '../components/Z3950ServersManager';
 
 const Settings: React.FC = () => {
+  const [appVersion, setAppVersion] = useState<string>(pkg.version);
   const [config, setConfig] = useState<Configuracion>({
     dias_prestamo: 7,
     nombre_biblioteca: ''
@@ -57,8 +62,12 @@ const Settings: React.FC = () => {
   } | null>(null);
 
   const [isExportingMarcXml, setIsExportingMarcXml] = useState(false);
+  const [isExportingOds, setIsExportingOds] = useState(false);
 
   useEffect(() => {
+    if (desktopBridge.isDesktop()) {
+      getVersion().then(setAppVersion).catch(() => {});
+    }
     dbService.getConfig().then(data => {
       setConfig({
         nombre_biblioteca: data.nombre_biblioteca || '',
@@ -95,13 +104,13 @@ const Settings: React.FC = () => {
 
   const handleBackup = async () => {
     const backupData = await dbService.exportarDatos();
-    const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(backupData, null, 2));
-    const downloadAnchorNode = document.createElement('a');
-    downloadAnchorNode.setAttribute("href", dataStr);
-    downloadAnchorNode.setAttribute("download", `biblioteca_backup_${new Date().toISOString().slice(0,10)}.json`);
-    document.body.appendChild(downloadAnchorNode);
-    downloadAnchorNode.click();
-    downloadAnchorNode.remove();
+    const filename = `biblioteca_backup_${new Date().toISOString().slice(0,10)}.json`;
+    await desktopBridge.saveTextFileWithDialog({
+      defaultFilename: filename,
+      filterName: 'Respaldo JSON',
+      extensions: ['json'],
+      content: JSON.stringify(backupData, null, 2),
+    });
   };
 
   const handleRestoreClick = () => {
@@ -460,37 +469,7 @@ const Settings: React.FC = () => {
       text += `================================================================================\n\n`;
 
       text += `--------------------------------------------------------------------------------\n`;
-      text += `1. DETALLE DE EJEMPLARES FÍSICOS (Ordenado por Nº de Inventario)\n`;
-      text += `--------------------------------------------------------------------------------\n`;
-      
-      const allCopies: { inventario: string; ubicacion: string; estado: string; titulo: string; autor: string }[] = [];
-      allBooks.forEach(l => {
-          l.ejemplares.forEach(c => {
-              allCopies.push({
-                  inventario: c.inventario,
-                  ubicacion: c.ubicacion || 'Sin ubicar',
-                  estado: c.estado,
-                  titulo: l.titulo,
-                  autor: l.responsabilidad_principal?.nombre || 'Sin autor'
-              });
-          });
-      });
-
-      // Ordenar copias por número de inventario usando ordenamiento natural
-      allCopies.sort((a, b) => a.inventario.localeCompare(b.inventario, undefined, { numeric: true, sensitivity: 'base' }));
-
-      if (allCopies.length === 0) {
-          text += `No se registran ejemplares físicos en el catálogo.\n`;
-      } else {
-          allCopies.forEach((c, idx) => {
-              const numStr = String(idx + 1).padStart(4, '0');
-              text += `[${numStr}] Inv: ${c.inventario.padEnd(12)} | Estado: ${c.estado.padEnd(14)} | Ubic: ${c.ubicacion.padEnd(20)} | ${c.titulo} - ${c.autor}\n`;
-          });
-      }
-
-      text += `\n\n`;
-      text += `--------------------------------------------------------------------------------\n`;
-      text += `2. DETALLE DE REGISTROS BIBLIOGRÁFICOS COMPLETOS (Ordenado por Título)\n`;
+      text += `DETALLE DE REGISTROS BIBLIOGRÁFICOS COMPLETOS (Ordenado por Título)\n`;
       text += `--------------------------------------------------------------------------------\n`;
 
       const sortedBooks = [...allBooks].sort((a, b) => a.titulo.localeCompare(b.titulo));
@@ -549,23 +528,120 @@ const Settings: React.FC = () => {
           });
       }
 
-      // Generar la descarga del archivo
+      // Generar y guardar el archivo
       const filename = `INVENTARIO_BIBLIOGRAFICO_GENERAL_${new Date().toISOString().slice(0, 10)}.txt`;
-      const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = filename;
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-      URL.revokeObjectURL(url);
+      await desktopBridge.saveTextFileWithDialog({
+        defaultFilename: filename,
+        filterName: 'Documento de texto',
+        extensions: ['txt'],
+        content: text,
+      });
     } catch (err: any) {
       setAlertModal({
         isOpen: true,
         title: 'Error al exportar inventario',
         message: err.message || 'No se pudo generar el documento del inventario bibliográfico general.'
       });
+    }
+  };
+
+  const exportarInventarioOds = async () => {
+    try {
+      setIsExportingOds(true);
+      const config = await dbService.getConfig();
+      const libraryName = config?.nombre_biblioteca || 'Auralib';
+      const allBooks = await dbService.listarRecursos();
+
+      const entries: {
+        inventario: string;
+        signatura: string;
+        titulo: string;
+        responsable: string;
+        editorial: string;
+        fecha: string;
+        estado: string;
+      }[] = [];
+
+      allBooks.forEach(l => {
+        const principal = l.responsabilidad_principal?.nombre?.trim() || '';
+        const isPlaceholder = principal.toLowerCase() === 'sin autor';
+        const secundario = (l.responsabilidad_secundaria || [])
+          .map(r => r.nombre?.trim())
+          .filter(Boolean)
+          .join('; ');
+        const responsable = principal && !isPlaceholder ? principal : secundario;
+
+        const editorial = Array.isArray(l.editor)
+          ? l.editor.map(e => e?.trim()).filter(Boolean).join(', ')
+          : String(l.editor || '').trim();
+        const fecha = Array.isArray(l.fecha)
+          ? l.fecha.map(f => f?.trim()).filter(Boolean).join(', ')
+          : String(l.fecha || '').trim();
+
+        (l.ejemplares || []).forEach(c => {
+          entries.push({
+            inventario: c.inventario || '',
+            signatura: c.ubicacion?.trim() || '',
+            titulo: l.titulo || '',
+            responsable,
+            editorial,
+            fecha,
+            estado: c.estado || ''
+          });
+        });
+      });
+
+      if (entries.length === 0) {
+        setAlertModal({
+          isOpen: true,
+          title: 'Catálogo sin ejemplares',
+          message: 'No hay ejemplares físicos registrados en el catálogo para exportar en hoja de cálculo.'
+        });
+        return;
+      }
+
+      entries.sort((a, b) =>
+        a.inventario.localeCompare(b.inventario, undefined, { numeric: true, sensitivity: 'base' })
+      );
+
+      const blob = await generarArchivoOds({
+        sheetName: 'Inventario',
+        title: `Inventario Bibliográfico - ${libraryName}`,
+        columns: [
+          { header: 'Inventario', widthCm: 3.2 },
+          { header: 'Signatura', widthCm: 4.5 },
+          { header: 'Título', widthCm: 8.5 },
+          { header: 'Responsable', widthCm: 6.5 },
+          { header: 'Editorial', widthCm: 5.0 },
+          { header: 'Fecha', widthCm: 2.8 },
+          { header: 'Estado', widthCm: 3.6 }
+        ],
+        rows: entries.map(e => [
+          e.inventario,
+          e.signatura,
+          e.titulo,
+          e.responsable,
+          e.editorial,
+          e.fecha,
+          e.estado
+        ])
+      });
+
+      const filename = `INVENTARIO_${new Date().toISOString().slice(0, 10)}.ods`;
+      await desktopBridge.saveBlobWithDialog({
+        defaultFilename: filename,
+        filterName: 'Hoja de cálculo OpenDocument',
+        extensions: ['ods'],
+        blob,
+      });
+    } catch (err: any) {
+      setAlertModal({
+        isOpen: true,
+        title: 'Error al exportar hoja de cálculo',
+        message: err.message || 'No se pudo generar el archivo .ods del inventario.'
+      });
+    } finally {
+      setIsExportingOds(false);
     }
   };
 
@@ -586,17 +662,15 @@ const Settings: React.FC = () => {
 
       const marcXmlContent = marcService.exportarMarcXml(recursos, config.nombre_biblioteca);
       const filename = `CATALOGO_AURALIB_MARCXML_${new Date().toISOString().slice(0, 10)}.xml`;
-      const blob = new Blob([marcXmlContent], { type: 'application/marcxml+xml;charset=utf-8' });
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = filename;
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-      URL.revokeObjectURL(url);
+      const saveRes = await desktopBridge.saveTextFileWithDialog({
+        defaultFilename: filename,
+        filterName: 'Catálogo MARCXML',
+        extensions: ['xml'],
+        content: marcXmlContent,
+      });
 
       setIsExportingMarcXml(false);
+      if (!saveRes.saved) return;
       setAlertModal({
         isOpen: true,
         title: 'Exportación a MARCXML completada',
@@ -657,11 +731,11 @@ const Settings: React.FC = () => {
                 value={config.fotos_usuarios_dir || ''} 
                 onChange={e => setConfig({...config, fotos_usuarios_dir: e.target.value})}
               />
-              {typeof window !== 'undefined' && (window as any).electronAPI && (
+              {desktopBridge.isDesktop() && (
                 <button
                   type="button"
                   onClick={async () => {
-                    const path = await (window as any).electronAPI.invoke('select-directory');
+                    const path = await desktopBridge.selectDirectory();
                     if (path) {
                       setConfig({...config, fotos_usuarios_dir: path});
                     }
@@ -689,11 +763,11 @@ const Settings: React.FC = () => {
                 value={config.imagenes_registros_dir || ''} 
                 onChange={e => setConfig({...config, imagenes_registros_dir: e.target.value})}
               />
-              {typeof window !== 'undefined' && (window as any).electronAPI && (
+              {desktopBridge.isDesktop() && (
                 <button
                   type="button"
                   onClick={async () => {
-                    const path = await (window as any).electronAPI.invoke('select-directory');
+                    const path = await desktopBridge.selectDirectory();
                     if (path) {
                       setConfig({...config, imagenes_registros_dir: path});
                     }
@@ -758,11 +832,11 @@ const Settings: React.FC = () => {
                           value={config.backup_dir || ''} 
                           onChange={e => setConfig({...config, backup_dir: e.target.value})}
                         />
-                        {typeof window !== 'undefined' && (window as any).electronAPI && (
+                        {desktopBridge.isDesktop() && (
                           <button
                             type="button"
                             onClick={async () => {
-                              const path = await (window as any).electronAPI.invoke('select-directory');
+                              const path = await desktopBridge.selectDirectory();
                               if (path) {
                                 setConfig({...config, backup_dir: path});
                               }
@@ -838,15 +912,38 @@ const Settings: React.FC = () => {
               {/* DESCARGA DE INVENTARIO */}
               <div className="pt-6 border-t border-gray-200">
                   <h4 className="font-semibold text-base text-gray-800 mb-1">Inventario</h4>
-                  <p className="text-sm text-gray-600 mb-4">Exporta el inventario bibliográfico general en un archivo de texto para obtener un listado de todos los ejemplares ordenados por número de inventario y, a continuación, todos los registros en formato etiquetado.</p>
-                  <button 
-                      onClick={exportarInventarioGeneral}
-                      className="w-full bg-blue-50 border border-blue-200 text-blue-700 py-3 rounded-lg hover:bg-blue-100 flex items-center justify-center gap-2 font-medium transition"
-                      id="btn-exportar-inventario"
-                      title="Generar e imprimir el Inventario Bibliográfico General"
-                  >
-                      🖨️ Exportar Inventario General
-                  </button>
+                  <p className="text-sm text-gray-600 mb-4">
+                      Exporta el inventario de ejemplares en hoja de cálculo <strong>.ods</strong> (ordenado por Nº de inventario) o el detalle completo de registros bibliográficos ordenados por título en archivo de texto <strong>.txt</strong>.
+                  </p>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <button 
+                          onClick={exportarInventarioOds}
+                          disabled={isExportingOds}
+                          className="w-full bg-emerald-50 border border-emerald-200 text-emerald-700 py-3 rounded-lg hover:bg-emerald-100 flex items-center justify-center gap-2 font-medium transition disabled:opacity-50"
+                          id="btn-exportar-inventario-ods"
+                          title="Exportar el inventario de ejemplares en hoja de cálculo (.ods)"
+                      >
+                          {isExportingOds ? (
+                              <>
+                                  <span className="animate-spin text-lg">⏳</span>
+                                  <span>Generando archivo .ods...</span>
+                              </>
+                          ) : (
+                              <>
+                                  <span>📊</span>
+                                  <span>Exportar Inventario (.ods)</span>
+                              </>
+                          )}
+                      </button>
+                      <button 
+                          onClick={exportarInventarioGeneral}
+                          className="w-full bg-blue-50 border border-blue-200 text-blue-700 py-3 rounded-lg hover:bg-blue-100 flex items-center justify-center gap-2 font-medium transition"
+                          id="btn-exportar-inventario"
+                          title="Exportar el detalle de registros bibliográficos completos en formato de texto (.txt)"
+                      >
+                          🖨️ Exportar Registros (.txt)
+                      </button>
+                  </div>
               </div>
 
               <div className="pt-6 border-t border-gray-200">
@@ -1038,7 +1135,7 @@ const Settings: React.FC = () => {
 
       {/* Acerca de / Créditos de desarrollo */}
       <div className="mt-8 text-center text-xs text-gray-500 border-t border-gray-300 pt-6">
-        <p className="font-semibold text-gray-700 text-sm">Auralib v1.3.0</p>
+        <p className="font-semibold text-gray-700 text-sm">Auralib v{appVersion}</p>
         <p className="mt-1">Sistema de Gestión Bibliotecaria</p>
       </div>
 

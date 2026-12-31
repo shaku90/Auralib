@@ -7,23 +7,24 @@ yarn-error.log*
 pnpm-debug.log*
 lerna-debug.log*
 
+# Node / Vite
 node_modules
 dist
 dist-ssr
-dist-electron
-release
 *.local
 
-# Editor directories and files
+# Tauri / Rust
+src-tauri/target
+src-tauri/gen/schemas
+
+# Editor / OS
 .vscode/*
 !.vscode/extensions.json
 .idea
 .DS_Store
+Thumbs.db
 *.suo
 *.ntvs*
 *.njsproj
 *.sln
 *.sw?
-
-# Chat attachments / temporary assets
-public/assets/aistudio/

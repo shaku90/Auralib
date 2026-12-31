@@ -1,4 +1,6 @@
 import React, { useEffect, useState } from 'react';
+import { dbService } from '../services/dbService';
+import { desktopBridge } from '../services/desktopBridge';
 
 interface ImagenRegistroProps {
   inventarios?: string[];
@@ -53,18 +55,13 @@ export const ImagenRegistro: React.FC<ImagenRegistroProps> = ({
     let active = true;
     const fetchPhoto = async () => {
       try {
-        const configRaw = localStorage.getItem('sigb_config');
-        if (configRaw) {
-          const config = JSON.parse(configRaw);
-          const dir = config.imagenes_registros_dir;
-          if (dir && (window as any).electronAPI) {
-            const parsedInventarios = JSON.parse(inventariosStr);
-            const result = await (window as any).electronAPI.invoke('get-registro-imagen', dir, {
-              inventarios: parsedInventarios,
-            });
-            if (active) setPhotoUrl(result);
-            return;
-          }
+        const config = await dbService.getConfig();
+        const dir = config.imagenes_registros_dir;
+        if (dir && desktopBridge.isDesktop()) {
+          const parsedInventarios = JSON.parse(inventariosStr);
+          const result = await desktopBridge.getRegistroImagen(dir, parsedInventarios);
+          if (active) setPhotoUrl(result);
+          return;
         }
       } catch (err) {
         console.error('Error al obtener la imagen del registro:', err);

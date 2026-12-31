@@ -1,6 +1,7 @@
 
 import React, { useState, useEffect, useRef } from 'react';
 import { dbService } from '../services/dbService';
+import { desktopBridge } from '../services/desktopBridge';
 import { Usuario, Recurso, Prestamo, EstadoRecurso, EstadoPrestamo } from '../types';
 import { UserAvatar } from '../components/UserAvatar';
 import { ImagenRegistro } from '../components/ImagenRegistro';
@@ -189,13 +190,9 @@ const Circulation: React.FC<CirculationProps> = ({ initialTab = 'prestamo' }) =>
   };
 
   const handleOpenExternal = (e: React.MouseEvent, url: string) => {
-    if (typeof window !== 'undefined' && (window as any).electronAPI) {
+    if (desktopBridge.isDesktop()) {
       e.preventDefault();
-      if ((window as any).electronAPI.openExternal) {
-        (window as any).electronAPI.openExternal(url);
-      } else {
-        (window as any).electronAPI.invoke('open-external-url', url);
-      }
+      desktopBridge.openExternal(url);
     }
   };
 

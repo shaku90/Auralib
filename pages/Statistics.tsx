@@ -374,8 +374,8 @@ const Statistics: React.FC = () => {
       {/* Encabezado Principal */}
       <div className="flex flex-col md:flex-row justify-between items-start md:items-center border-b border-gray-200 pb-4">
         <div>
-          <h2 className="text-2xl font-bold text-gray-800 flex items-center gap-2 tracking-tight">
-            <span>📊</span> Estadísticas y analítica
+          <h2 className="text-2xl font-bold text-gray-800 tracking-tight">
+            Estadísticas y analítica
           </h2>
         </div>
       </div>
@@ -440,11 +440,11 @@ const Statistics: React.FC = () => {
           </div>
         </div>
 
-        {/* Fila 2: Bento Grid con Materiales más solicitados + Usuarios + Preferencia de temas */}
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-          {/* Columna izquierda (2 cols): 3. Materiales más solicitados + 4. Usuarios con mayor circulación */}
-          <div className="lg:col-span-2 space-y-6">
-            {/* 3. MATERIALES MÁS SOLICITADOS (TOP HISTÓRICO) */}
+        {/* Fila 2: 2 columnas balanceadas — Izquierda: Materiales + Temas | Derecha: Usuarios */}
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          {/* Columna izquierda: Materiales más solicitados + Preferencia de temas */}
+          <div className="flex flex-col gap-6 min-w-0">
+            {/* MATERIALES MÁS SOLICITADOS (TOP HISTÓRICO) */}
             <div className="bg-white p-6 rounded-xl shadow-sm border border-gray-200">
               <h4 className="text-sm font-bold text-gray-700 uppercase tracking-wider mb-4 border-b border-gray-200 pb-2 flex items-center justify-between">
                 <span>🏆 Materiales más solicitados (top histórico)</span>
@@ -454,127 +454,33 @@ const Statistics: React.FC = () => {
                 <p className="text-sm text-gray-400 italic text-center py-6">No se registraron préstamos de recursos en el catálogo aún.</p>
               ) : (
                 <div className="space-y-3">
-                  {topLibros.map((item, index) => {
-                    const maxCount = topLibros[0]?.prestamosCount || 1;
-                    const pct = (item.prestamosCount / maxCount) * 100;
-                    return (
-                      <div key={index} className="flex flex-col sm:flex-row items-start sm:items-center gap-2 justify-between p-2.5 hover:bg-gray-50 rounded-lg border border-transparent hover:border-gray-200 transition">
-                        <div className="flex gap-3 items-center min-w-0 flex-1">
-                          <div className="w-6 h-6 bg-blue-900 text-white rounded-full flex items-center justify-center text-xs font-bold shrink-0">
-                            {index + 1}
-                          </div>
-                          <div className="truncate">
-                            <p className="text-sm font-semibold text-gray-800 truncate" title={item.recurso.titulo}>
-                              {item.recurso.titulo}
-                            </p>
-                            <p className="text-xs text-gray-400 font-medium truncate">
-                              {item.recurso.responsabilidad_principal?.nombre || 'Sin autor registrado'} • <span className="bg-gray-100 rounded text-[10px] px-1 py-0.2">{item.recurso.tipo_material}</span>
-                            </p>
-                          </div>
-                        </div>
-                        
-                        <div className="flex items-center gap-3 w-full sm:w-[40%] text-right shrink-0">
-                          <div className="hidden sm:block flex-1 bg-gray-100 h-2 rounded-full overflow-hidden">
-                            <div className="bg-blue-600 h-full rounded-full" style={{ width: `${pct}%` }} />
-                          </div>
-                          <span className="text-xs font-bold text-blue-950 bg-blue-50 px-2.5 py-1 rounded-full whitespace-nowrap">
-                            {item.prestamosCount} {item.prestamosCount === 1 ? 'préstamo' : 'préstamos'}
-                          </span>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-
-            {/* 4. USUARIOS CON MAYOR CIRCULACIÓN ACTIVA */}
-            <div className="bg-white p-6 rounded-xl shadow-sm border border-gray-200">
-              <h4 className="text-sm font-bold text-gray-700 uppercase tracking-wider mb-4 flex items-center justify-between border-b border-gray-200 pb-2">
-                <span>👥 Usuarios con mayor circulación activa</span>
-                <span className="text-xs normal-case text-gray-400 font-normal">Préstamos totales</span>
-              </h4>
-
-              {topUsuarios.length === 0 ? (
-                <p className="text-sm text-gray-400 italic text-center py-6">No se registran transacciones correspondientes a usuarios válidos.</p>
-              ) : (
-                <div className="space-y-3">
-                  {topUsuarios.map((item, index) => {
-                    const rankColors = [
-                      {
-                        numberClass: 'text-[#22092C]',
-                        cardClass: 'bg-gradient-to-r from-[#22092C] via-[#350F43] to-[#451457] border-[#22092C]/40',
-                      },
-                      {
-                        numberClass: 'text-[#872341]',
-                        cardClass: 'bg-gradient-to-r from-[#872341] via-[#9B2749] to-[#AD2E53] border-[#872341]/40',
-                      },
-                      {
-                        numberClass: 'text-[#BE3144]',
-                        cardClass: 'bg-gradient-to-r from-[#BE3144] via-[#CE374C] to-[#DC3F53] border-[#BE3144]/40',
-                      },
-                      {
-                        numberClass: 'text-[#D84542]',
-                        cardClass: 'bg-gradient-to-r from-[#D84542] via-[#E44F42] to-[#EE5741] border-[#D84542]/40',
-                      },
-                      {
-                        numberClass: 'text-[#F05941]',
-                        cardClass: 'bg-gradient-to-r from-[#F05941] via-[#F46B52] to-[#F77C65] border-[#F05941]/40',
-                      }
-                    ];
-                    const colorConfig = rankColors[index % rankColors.length];
-                    
-                    return (
-                      <div key={index} className="flex items-center gap-2 sm:gap-3 group">
-                        {/* Número gigante de ranking a la izquierda con el color del paso */}
-                        <div className={`text-6xl sm:text-7xl md:text-8xl font-black ${colorConfig.numberClass} select-none w-8 sm:w-12 md:w-14 text-right pr-1 tracking-tighter shrink-0 transition-transform group-hover:scale-105 duration-300`}>
+                  {topLibros.map((item, index) => (
+                    <div key={index} className="flex items-center gap-3 justify-between p-2.5 hover:bg-gray-50 rounded-lg border border-transparent hover:border-gray-200 transition">
+                      <div className="flex gap-3 items-center min-w-0 flex-1">
+                        <div className="w-6 h-6 bg-blue-900 text-white rounded-full flex items-center justify-center text-xs font-bold shrink-0">
                           {index + 1}
                         </div>
-
-                        {/* Contenedor de tarjeta con fondo degradado y textos claros */}
-                        <div className={`flex-1 ${colorConfig.cardClass} border rounded-2xl py-2 px-3 sm:py-2.5 sm:px-4 md:py-3 md:px-5 flex items-center justify-between shadow-sm hover:shadow-md transition duration-300`}>
-                          {/* Sección izquierda: Avatar e información */}
-                          <div className="flex items-center gap-3 sm:gap-4 min-w-0">
-                            <UserAvatar 
-                              dni={item.usuario.dni} 
-                              nombre={item.usuario.nombre} 
-                              apellido={item.usuario.apellido} 
-                              className="w-10 h-10 sm:w-11 sm:h-11 md:w-12 md:h-12 shrink-0 shadow-sm border border-white/40"
-                              fallbackSize="text-xs sm:text-sm"
-                            />
-                            <div className="min-w-0">
-                              <p className="text-sm sm:text-base font-bold text-white truncate">
-                                {item.usuario.apellido}, {item.usuario.nombre}
-                              </p>
-                              <div className="flex flex-col sm:flex-row sm:items-center gap-1 sm:gap-x-2 sm:gap-y-0 mt-0.5 sm:mt-1 text-xs">
-                                <span className="bg-white/20 text-white font-medium px-2 py-0.5 rounded text-[10px] sm:text-[11px] shrink-0 border border-white/30">
-                                  DNI {item.usuario.dni}
-                                </span>
-                                <span className="hidden sm:inline text-white/60">•</span>
-                                <span className="bg-white/20 text-white font-medium px-2 py-0.5 rounded text-[10px] sm:text-[11px] truncate max-w-[120px] sm:max-w-none border border-white/30">
-                                  {item.usuario.rol}
-                                </span>
-                              </div>
-                            </div>
-                          </div>
-
-                          {/* Sección derecha: Cantidad directa de préstamos en texto blanco */}
-                          <div className="flex flex-col items-center justify-center shrink-0 text-white transition-transform group-hover:scale-105 duration-300 mr-2">
-                            <span className="text-xl sm:text-2xl md:text-3xl font-black font-mono leading-none text-white">{item.prestamosCount}</span>
-                            <span className="text-[8px] sm:text-[9px] md:text-[10px] font-bold uppercase tracking-widest mt-0.5 text-white/90">Préstamos</span>
-                          </div>
+                        <div className="truncate">
+                          <p className="text-sm font-semibold text-gray-800 truncate" title={item.recurso.titulo}>
+                            {item.recurso.titulo}
+                          </p>
+                          <p className="text-xs text-gray-400 font-medium truncate">
+                            {item.recurso.responsabilidad_principal?.nombre || 'Sin autor registrado'} • <span className="bg-gray-100 rounded text-[10px] px-1 py-0.2">{item.recurso.tipo_material}</span>
+                          </p>
                         </div>
                       </div>
-                    );
-                  })}
+                      
+                      <span className="text-xs font-bold text-blue-950 bg-blue-50 px-2.5 py-1 rounded-full whitespace-nowrap shrink-0">
+                        {item.prestamosCount} {item.prestamosCount === 1 ? 'préstamo' : 'préstamos'}
+                      </span>
+                    </div>
+                  ))}
                 </div>
               )}
             </div>
-          </div>
 
-          {/* Columna derecha (1 col): 5. PREFERENCIA DE TEMAS */}
-          <div className="space-y-6">
-            <div className="bg-white p-6 rounded-xl shadow-sm border border-gray-200">
+            {/* PREFERENCIA DE TEMAS */}
+            <div className="bg-white p-6 rounded-xl shadow-sm border border-gray-200 flex-1">
               <h4 className="text-sm font-bold text-gray-700 uppercase tracking-wider mb-4 border-b border-gray-200 pb-2 flex items-center justify-between">
                 <span>📖 Preferencia de temas</span>
                 <span className="text-xs normal-case text-gray-400 font-normal">Préstamos</span>
@@ -584,30 +490,123 @@ const Statistics: React.FC = () => {
                 <p className="text-sm text-gray-400 italic text-center py-6">No hay suficientes registros categorizados con temas o materias.</p>
               ) : (
                 <div className="space-y-3">
-                  {topMaterias.map((item, index) => {
+                  {(() => {
                     const maxCount = topMaterias[0]?.count || 1;
-                    const pct = Math.min((item.count / maxCount) * 100, 100);
-                    const colors = [
-                      'bg-purple-600', 'bg-indigo-600', 'bg-indigo-500', 
-                      'bg-pink-500', 'bg-blue-500', 'bg-purple-400'
-                    ];
-                    const col = colors[index % colors.length];
+                    const uniqueCounts = Array.from(new Set(topMaterias.map(m => m.count)));
+                    const maxRank = Math.max(uniqueCounts.length - 1, 1);
 
-                    return (
-                      <div key={index} className="space-y-1">
-                        <div className="flex justify-between text-xs font-semibold text-gray-700">
-                          <span className="truncate max-w-[80%]">{item.category}</span>
-                          <span className="text-gray-500 whitespace-nowrap">{item.count}</span>
+                    return topMaterias.map((item, index) => {
+                      const pct = Math.min((item.count / maxCount) * 100, 100);
+                      const rank = uniqueCounts.indexOf(item.count);
+                      const t = uniqueCounts.length > 1 ? rank / maxRank : 0;
+                      // Escala monocromática violeta de oscuro (más préstamos) a claro (menos préstamos)
+                      const sat = Math.round(72 + t * 15);
+                      const light = Math.round(32 + t * 43);
+                      const barColor = `hsl(268, ${sat}%, ${light}%)`;
+
+                      return (
+                        <div key={index} className="space-y-1">
+                          <div className="flex justify-between text-xs font-semibold text-gray-700">
+                            <span className="truncate max-w-[80%]">{item.category}</span>
+                            <span className="text-gray-500 whitespace-nowrap">{item.count}</span>
+                          </div>
+                          <div className="w-full bg-gray-100 h-2 rounded-full overflow-hidden">
+                            <div
+                              className="h-full rounded-full transition-all duration-300"
+                              style={{ width: `${pct}%`, backgroundColor: barColor }}
+                            />
+                          </div>
                         </div>
-                        <div className="w-full bg-gray-100 h-2 rounded-full overflow-hidden">
-                          <div className={`${col} h-full rounded-full transition-all`} style={{ width: `${pct}%` }} />
-                        </div>
-                      </div>
-                    );
-                  })}
+                      );
+                    });
+                  })()}
                 </div>
               )}
             </div>
+          </div>
+
+          {/* Columna derecha: Usuarios con mayor circulación activa */}
+          <div className="bg-white p-6 rounded-xl shadow-sm border border-gray-200 h-full min-w-0">
+            <h4 className="text-sm font-bold text-gray-700 uppercase tracking-wider mb-4 flex items-center justify-between border-b border-gray-200 pb-2">
+              <span>👥 Usuarios con mayor circulación activa</span>
+              <span className="text-xs normal-case text-gray-400 font-normal">Préstamos totales</span>
+            </h4>
+
+            {topUsuarios.length === 0 ? (
+              <p className="text-sm text-gray-400 italic text-center py-6">No se registran transacciones correspondientes a usuarios válidos.</p>
+            ) : (
+              <div className="space-y-3">
+                {topUsuarios.map((item, index) => {
+                  const rankColors = [
+                    {
+                      numberClass: 'text-[#22092C]',
+                      cardClass: 'bg-gradient-to-r from-[#22092C] via-[#350F43] to-[#451457] border-[#22092C]/40',
+                    },
+                    {
+                      numberClass: 'text-[#872341]',
+                      cardClass: 'bg-gradient-to-r from-[#872341] via-[#9B2749] to-[#AD2E53] border-[#872341]/40',
+                    },
+                    {
+                      numberClass: 'text-[#BE3144]',
+                      cardClass: 'bg-gradient-to-r from-[#BE3144] via-[#CE374C] to-[#DC3F53] border-[#BE3144]/40',
+                    },
+                    {
+                      numberClass: 'text-[#D84542]',
+                      cardClass: 'bg-gradient-to-r from-[#D84542] via-[#E44F42] to-[#EE5741] border-[#D84542]/40',
+                    },
+                    {
+                      numberClass: 'text-[#F05941]',
+                      cardClass: 'bg-gradient-to-r from-[#F05941] via-[#F46B52] to-[#F77C65] border-[#F05941]/40',
+                    }
+                  ];
+                  const colorConfig = rankColors[index % rankColors.length];
+                  
+                  return (
+                    <div key={index} className="flex items-center gap-2 sm:gap-3 group">
+                      {/* Número gigante de ranking a la izquierda con el color del paso */}
+                      <div className={`text-6xl sm:text-7xl md:text-8xl font-black ${colorConfig.numberClass} select-none w-8 sm:w-12 md:w-14 text-right pr-1 tracking-tighter shrink-0 transition-transform group-hover:scale-105 duration-300`}>
+                        {index + 1}
+                      </div>
+
+                      {/* Contenedor de tarjeta con fondo degradado y textos claros */}
+                      <div className={`flex-1 min-w-0 ${colorConfig.cardClass} border rounded-2xl py-2 px-3 sm:py-2.5 sm:px-4 md:py-3 md:px-5 flex items-center justify-between shadow-sm hover:shadow-md transition duration-300`}>
+                        {/* Sección izquierda: Avatar e información */}
+                        <div className="flex items-center gap-3 sm:gap-4 min-w-0">
+                          <UserAvatar 
+                            dni={item.usuario.dni} 
+                            nombre={item.usuario.nombre} 
+                            apellido={item.usuario.apellido} 
+                            className="w-10 h-10 sm:w-11 sm:h-11 md:w-12 md:h-12 shrink-0 shadow-sm"
+                            fallbackSize="text-xs sm:text-sm"
+                            fallbackClassName="bg-gray-50 border border-white/40 text-gray-400"
+                          />
+                          <div className="min-w-0">
+                            <p className="text-sm sm:text-base font-bold text-white truncate">
+                              {item.usuario.apellido}, {item.usuario.nombre}
+                            </p>
+                            <div className="flex flex-col sm:flex-row sm:items-center gap-1 sm:gap-x-2 sm:gap-y-0 mt-0.5 sm:mt-1 text-xs">
+                              <span className="bg-white/20 text-white font-medium px-2 py-0.5 rounded text-[10px] sm:text-[11px] shrink-0 border border-white/30">
+                                DNI {item.usuario.dni}
+                              </span>
+                              <span className="hidden sm:inline text-white/60">•</span>
+                              <span className="bg-white/20 text-white font-medium px-2 py-0.5 rounded text-[10px] sm:text-[11px] truncate max-w-[120px] sm:max-w-none border border-white/30">
+                                {item.usuario.rol}
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+
+                        {/* Sección derecha: Cantidad directa de préstamos en texto blanco */}
+                        <div className="flex flex-col items-center justify-center shrink-0 text-white transition-transform group-hover:scale-105 duration-300 ml-2 mr-1">
+                          <span className="text-xl sm:text-2xl md:text-3xl font-black font-mono leading-none text-white">{item.prestamosCount}</span>
+                          <span className="text-[8px] sm:text-[9px] md:text-[10px] font-bold uppercase tracking-widest mt-0.5 text-white/90">Préstamos</span>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
         </div>
       </div>
@@ -676,28 +675,40 @@ const Statistics: React.FC = () => {
             {materialDist.length === 0 ? (
               <p className="text-sm text-gray-400 italic text-center py-6">Colección vacía. Ingresa recursos en el catálogo.</p>
             ) : (
-              <div className="space-y-3 max-h-72 overflow-y-auto pr-1">
-                {materialDist.map((item, index) => {
-                  const colors = [
-                    'bg-blue-500', 'bg-purple-500', 'bg-emerald-500', 
-                    'bg-orange-500', 'bg-pink-500', 'bg-teal-500', 
-                    'bg-indigo-500', 'bg-red-500'
-                  ];
-                  const col = colors[index % colors.length];
-                  
-                  return (
-                    <div key={index} className="p-2 border border-gray-100 hover:border-gray-200 rounded-lg flex items-center justify-between text-xs transition bg-gray-50/50">
-                      <div className="flex items-center gap-2 min-w-0">
-                        <span className={`w-3 h-3 rounded-full shrink-0 ${col}`} />
-                        <span className="font-semibold text-gray-700 truncate">{item.type}</span>
+              <div className="space-y-2.5 max-h-72 overflow-y-auto pr-1">
+                {(() => {
+                  const uniqueCounts = Array.from(new Set(materialDist.map(m => m.count)));
+                  const maxRank = Math.max(uniqueCounts.length - 1, 1);
+
+                  return materialDist.map((item, index) => {
+                    const rank = uniqueCounts.indexOf(item.count);
+                    const t = uniqueCounts.length > 1 ? rank / maxRank : 0;
+                    // Escala monocromática de azul oscuro (mayor %) a celeste claro (menor %)
+                    const hue = Math.round(224 - t * 19);
+                    const sat = Math.round(72 + t * 18);
+                    const light = Math.round(30 + t * 43);
+                    const barColor = `hsl(${hue}, ${sat}%, ${light}%)`;
+                    const barWidth = item.count > 0 ? Math.min(Math.max(item.percentage, 2), 100) : 0;
+
+                    return (
+                      <div key={index} className="space-y-1">
+                        <div className="flex items-baseline justify-between gap-2 text-xs">
+                          <span className="font-semibold text-gray-700 truncate">{item.type}</span>
+                          <div className="text-right shrink-0">
+                            <span className="font-bold text-gray-800">{item.count}</span>{' '}
+                            <span className="text-gray-400 font-medium font-mono">({item.percentage}%)</span>
+                          </div>
+                        </div>
+                        <div className="w-full bg-gray-100 h-2 rounded-full overflow-hidden">
+                          <div
+                            className="h-full rounded-full transition-all duration-300"
+                            style={{ width: `${barWidth}%`, backgroundColor: barColor }}
+                          />
+                        </div>
                       </div>
-                      <div className="text-right shrink-0">
-                        <span className="font-bold text-gray-800">{item.count}</span>{' '}
-                        <span className="text-gray-400 font-medium font-mono">({item.percentage}%)</span>
-                      </div>
-                    </div>
-                  );
-                })}
+                    );
+                  });
+                })()}
               </div>
             )}
           </div>

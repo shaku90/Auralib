@@ -64,11 +64,14 @@ export interface Recurso {
   // Publicación
   lugar_publicacion?: string[];
   editor?: string[];
+  editorial?: string;
   fecha?: string[];
+  anio?: string;
   edicion?: string;
 
   // Descripción Física
   extension?: string;
+  paginas?: string;
   otros_detalles_fisicos?: string; // Detalles ilustrativos u otros físicos
   dimensiones?: string;
   material_complementario?: string;
@@ -140,6 +143,9 @@ export interface Prestamo {
   usuario_nombre?: string;
   usuario_dni?: string;
   recurso_titulo?: string;
+  libro_titulo?: string;
+  libro_inventario?: string;
+  recurso_inventarios?: string[];
 }
 
 // Configuración de servidores Z39.50 (Catalogación cooperativa)
@@ -219,6 +225,7 @@ export interface BackupData {
   prestamos: Prestamo[];
   indices: string[];
   autoridades?: string[];
+  autoridades_tipos?: Record<string, TipoResponsabilidad>;
   config: Configuracion;
   timestamp: string;
 }

@@ -1,0 +1,26 @@
+[package]
+name = "auralib"
+version = "1.4.0"
+description = "Auralib - Sistema de Gestión Bibliotecaria"
+authors = ["Facundo Belascoain Kirby <facundo.belascoain@gmail.com>"]
+license = "GPL-3.0"
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+rfd = "0.15"
+open = "5"
+unicode-normalization = "0.1"
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = "thin"
+opt-level = 3
+strip = true

@@ -19,7 +19,7 @@ Auralib está diseñado bajo el principio de **privacidad por diseño**:
 
 ## 2. Información gestionada dentro de la aplicación
 
-La información que el bibliotecario o administrador registra en Auralib (tales como nombres de usuarios de la biblioteca, números de documento/DNI, registros de catálogo bibliográfico, inventarios y préstamos) se almacena **únicamente de forma local** en el almacenamiento del navegador/dispositivo donde está instalada la aplicación (mediante `localStorage` y archivos de respaldo generados localmente).
+La información que el bibliotecario o administrador registra en Auralib (tales como nombres de usuarios de la biblioteca, números de documento/DNI, registros de catálogo bibliográfico, inventarios y préstamos) se almacena **únicamente de forma local** en el dispositivo donde está instalada la aplicación (mediante archivos JSON en la carpeta local de datos de la aplicación y archivos de respaldo generados localmente).
 
 Ni el desarrollador de Auralib ni terceros tienen acceso en ningún momento a los registros cargados en la base de datos de la biblioteca.
 
